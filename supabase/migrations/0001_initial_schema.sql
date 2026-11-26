@@ -21,7 +21,9 @@ CREATE TABLE IF NOT EXISTS public.profiles (
 );
 
 CREATE INDEX IF NOT EXISTS idx_profiles_username ON public.profiles (lower(username));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_username_lower_unique ON public.profiles (lower(username)) WHERE username IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_profiles_peer_id ON public.profiles (peer_id);
+CREATE INDEX IF NOT EXISTS idx_profiles_online_last_seen ON public.profiles (is_online DESC, last_seen_at DESC);
 
 -- 2. User Contacts & Verification State (tracks safety-number verification & blocklist)
 CREATE TABLE IF NOT EXISTS public.user_contacts (
@@ -58,6 +60,7 @@ CREATE TABLE IF NOT EXISTS public.conversations (
 
 CREATE INDEX IF NOT EXISTS idx_conversations_client_conv_id ON public.conversations (client_conv_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_last_message_at ON public.conversations (last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_conversations_created_by ON public.conversations (created_by);
 
 -- 4. Conversation Members (roles, per-member E2EE group key envelope, per-user mute/pin)
 CREATE TABLE IF NOT EXISTS public.conversation_members (
@@ -73,7 +76,7 @@ CREATE TABLE IF NOT EXISTS public.conversation_members (
     PRIMARY KEY (conversation_id, user_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_conversation_members_user ON public.conversation_members (user_id);
+CREATE INDEX IF NOT EXISTS idx_conversation_members_user ON public.conversation_members (user_id, conversation_id);
 
 -- 5. Encrypted Messages (server stores client-side E2EE ciphertext, NEVER plaintext)
 CREATE TABLE IF NOT EXISTS public.messages (
@@ -101,7 +104,10 @@ CREATE TABLE IF NOT EXISTS public.messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON public.messages (conversation_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_messages_conv_client_ts ON public.messages (conversation_id, client_timestamp_ms ASC);
 CREATE INDEX IF NOT EXISTS idx_messages_client_msg_id ON public.messages (client_msg_id);
+CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON public.messages (sender_id);
+CREATE INDEX IF NOT EXISTS idx_messages_conv_status ON public.messages (conversation_id, status);
 CREATE INDEX IF NOT EXISTS idx_messages_expires_at ON public.messages (expires_at) WHERE expires_at IS NOT NULL;
 
 -- 6. Delivery & Read Receipts
@@ -133,43 +139,53 @@ CREATE TABLE IF NOT EXISTS public.call_logs (
 CREATE INDEX IF NOT EXISTS idx_call_logs_caller ON public.call_logs (caller_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_call_logs_callee ON public.call_logs (callee_id, started_at DESC);
 
--- Enable Postgres Changes publication for Realtime sync
+-- Ensure full row images for Realtime UPDATE/DELETE broadcasts
+ALTER TABLE public.profiles REPLICA IDENTITY FULL;
+ALTER TABLE public.conversations REPLICA IDENTITY FULL;
+ALTER TABLE public.conversation_members REPLICA IDENTITY FULL;
+ALTER TABLE public.messages REPLICA IDENTITY FULL;
+ALTER TABLE public.message_receipts REPLICA IDENTITY FULL;
+ALTER TABLE public.call_logs REPLICA IDENTITY FULL;
+
+-- Enable Postgres Changes publication for Realtime sync (idempotent)
 DO $$
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_publication_tables
-        WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'messages'
-    ) THEN
-        ALTER PUBLICATION supabase_realtime ADD TABLE public.messages;
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_publication_tables
-        WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'conversations'
-    ) THEN
-        ALTER PUBLICATION supabase_realtime ADD TABLE public.conversations;
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_publication_tables
-        WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'conversation_members'
-    ) THEN
-        ALTER PUBLICATION supabase_realtime ADD TABLE public.conversation_members;
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_publication_tables
-        WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'message_receipts'
-    ) THEN
-        ALTER PUBLICATION supabase_realtime ADD TABLE public.message_receipts;
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_publication_tables
-        WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'call_logs'
-    ) THEN
-        ALTER PUBLICATION supabase_realtime ADD TABLE public.call_logs;
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_publication_tables
-        WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'profiles'
-    ) THEN
-        ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles;
+    IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_publication_tables
+            WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'messages'
+        ) THEN
+            ALTER PUBLICATION supabase_realtime ADD TABLE public.messages;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_publication_tables
+            WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'conversations'
+        ) THEN
+            ALTER PUBLICATION supabase_realtime ADD TABLE public.conversations;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_publication_tables
+            WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'conversation_members'
+        ) THEN
+            ALTER PUBLICATION supabase_realtime ADD TABLE public.conversation_members;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_publication_tables
+            WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'message_receipts'
+        ) THEN
+            ALTER PUBLICATION supabase_realtime ADD TABLE public.message_receipts;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_publication_tables
+            WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'call_logs'
+        ) THEN
+            ALTER PUBLICATION supabase_realtime ADD TABLE public.call_logs;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_publication_tables
+            WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'profiles'
+        ) THEN
+            ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles;
+        END IF;
     END IF;
 END $$;

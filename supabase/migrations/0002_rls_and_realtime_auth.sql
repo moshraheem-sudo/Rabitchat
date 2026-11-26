@@ -164,11 +164,18 @@ CREATE POLICY "conversations_insert_creator"
     WITH CHECK (created_by = auth.uid());
 
 DROP POLICY IF EXISTS "conversations_update_members" ON public.conversations;
-CREATE POLICY "conversations_update_members"
+DROP POLICY IF EXISTS "conversations_update_authorized" ON public.conversations;
+CREATE POLICY "conversations_update_authorized"
     ON public.conversations FOR UPDATE
     TO authenticated
-    USING (public.is_conversation_member(id, auth.uid()))
-    WITH CHECK (public.is_conversation_member(id, auth.uid()));
+    USING (
+        public.is_conversation_admin(id, auth.uid())
+        OR (NOT is_group AND public.is_conversation_member(id, auth.uid()))
+    )
+    WITH CHECK (
+        public.is_conversation_admin(id, auth.uid())
+        OR (NOT is_group AND public.is_conversation_member(id, auth.uid()))
+    );
 
 DROP POLICY IF EXISTS "conversations_delete_admin" ON public.conversations;
 CREATE POLICY "conversations_delete_admin"
@@ -184,12 +191,20 @@ CREATE POLICY "conversation_members_select_member"
     USING (public.is_conversation_member(conversation_id, auth.uid()));
 
 DROP POLICY IF EXISTS "conversation_members_insert_admin_or_self" ON public.conversation_members;
-CREATE POLICY "conversation_members_insert_admin_or_self"
+DROP POLICY IF EXISTS "conversation_members_insert_admin_or_creator" ON public.conversation_members;
+CREATE POLICY "conversation_members_insert_admin_or_creator"
     ON public.conversation_members FOR INSERT
     TO authenticated
     WITH CHECK (
-        user_id = auth.uid()
-        OR public.is_conversation_admin(conversation_id, auth.uid())
+        public.is_conversation_admin(conversation_id, auth.uid())
+        OR (
+            user_id = auth.uid()
+            AND EXISTS (
+                SELECT 1 FROM public.conversations c
+                WHERE c.id = conversation_id
+                  AND c.created_by = auth.uid()
+            )
+        )
     );
 
 DROP POLICY IF EXISTS "conversation_members_update_self_or_admin" ON public.conversation_members;
@@ -215,6 +230,8 @@ CREATE POLICY "conversation_members_delete_self_or_admin"
     );
 
 -- 5. Messages Policies
+-- Column-level mutability is strictly enforced by trigger trg_enforce_message_update_permissions:
+-- only sender can edit content/media; only sender/admin can soft-delete; members can update reactions/read status.
 DROP POLICY IF EXISTS "messages_select_member" ON public.messages;
 CREATE POLICY "messages_select_member"
     ON public.messages FOR SELECT
@@ -287,10 +304,11 @@ CREATE POLICY "call_logs_select_participants"
     USING (caller_id = auth.uid() OR callee_id = auth.uid());
 
 DROP POLICY IF EXISTS "call_logs_insert_caller" ON public.call_logs;
-CREATE POLICY "call_logs_insert_caller"
+DROP POLICY IF EXISTS "call_logs_insert_participants" ON public.call_logs;
+CREATE POLICY "call_logs_insert_participants"
     ON public.call_logs FOR INSERT
     TO authenticated
-    WITH CHECK (caller_id = auth.uid());
+    WITH CHECK (caller_id = auth.uid() OR callee_id = auth.uid());
 
 DROP POLICY IF EXISTS "call_logs_update_participants" ON public.call_logs;
 CREATE POLICY "call_logs_update_participants"

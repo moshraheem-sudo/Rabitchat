@@ -47,7 +47,133 @@ CREATE TRIGGER trg_on_message_inserted
     AFTER INSERT ON public.messages
     FOR EACH ROW EXECUTE FUNCTION public.on_message_inserted();
 
--- Auto-bootstrap profile row on new auth.users signup if metadata was passed
+-- Column-level security guard for messages:
+-- prevents members from editing another user's encrypted_content or forging sender/immutable fields
+CREATE OR REPLACE FUNCTION public.enforce_message_update_permissions()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_uid uuid := auth.uid();
+    v_is_sender boolean;
+    v_is_admin boolean;
+BEGIN
+    IF v_uid IS NULL THEN
+        RETURN NEW;
+    END IF;
+
+    IF NEW.id IS DISTINCT FROM OLD.id
+       OR NEW.client_msg_id IS DISTINCT FROM OLD.client_msg_id
+       OR NEW.conversation_id IS DISTINCT FROM OLD.conversation_id
+       OR NEW.sender_id IS DISTINCT FROM OLD.sender_id
+       OR NEW.sender_peer_id IS DISTINCT FROM OLD.sender_peer_id
+       OR NEW.sender_name IS DISTINCT FROM OLD.sender_name
+       OR NEW.client_timestamp_ms IS DISTINCT FROM OLD.client_timestamp_ms
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'Immutable message fields cannot be modified';
+    END IF;
+
+    v_is_sender := (OLD.sender_id = v_uid);
+    v_is_admin := public.is_conversation_admin(OLD.conversation_id, v_uid);
+
+    IF NOT v_is_sender THEN
+        IF NEW.encrypted_content IS DISTINCT FROM OLD.encrypted_content
+           OR NEW.encrypted_file_meta IS DISTINCT FROM OLD.encrypted_file_meta
+           OR NEW.storage_path IS DISTINCT FROM OLD.storage_path
+           OR NEW.msg_type IS DISTINCT FROM OLD.msg_type
+           OR NEW.reply_to_client_msg_id IS DISTINCT FROM OLD.reply_to_client_msg_id
+           OR NEW.is_edited IS DISTINCT FROM OLD.is_edited
+           OR NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN
+            IF NOT (v_is_admin AND NEW.is_deleted = true AND NEW.encrypted_content = '') THEN
+                RAISE EXCEPTION 'Only message sender can edit message content';
+            END IF;
+        END IF;
+
+        IF NEW.is_deleted IS DISTINCT FROM OLD.is_deleted AND NOT v_is_admin THEN
+            RAISE EXCEPTION 'Only sender or conversation admin can delete this message';
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_message_update_permissions ON public.messages;
+CREATE TRIGGER trg_enforce_message_update_permissions
+    BEFORE UPDATE ON public.messages
+    FOR EACH ROW EXECUTE FUNCTION public.enforce_message_update_permissions();
+
+-- Column-level security guard for conversation_members:
+-- prevents non-admin members from escalating their own role or tampering with wrapped group keys
+CREATE OR REPLACE FUNCTION public.enforce_conversation_member_update_permissions()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_uid uuid := auth.uid();
+BEGIN
+    IF v_uid IS NULL THEN
+        RETURN NEW;
+    END IF;
+
+    IF NEW.conversation_id IS DISTINCT FROM OLD.conversation_id
+       OR NEW.user_id IS DISTINCT FROM OLD.user_id
+       OR NEW.joined_at IS DISTINCT FROM OLD.joined_at THEN
+        RAISE EXCEPTION 'Immutable membership fields cannot be modified';
+    END IF;
+
+    IF NOT public.is_conversation_admin(OLD.conversation_id, v_uid) THEN
+        IF NEW.role IS DISTINCT FROM OLD.role
+           OR NEW.encrypted_group_key IS DISTINCT FROM OLD.encrypted_group_key
+           OR NEW.key_sender_public_key_b64 IS DISTINCT FROM OLD.key_sender_public_key_b64 THEN
+            RAISE EXCEPTION 'Only conversation admins can modify member roles or group keys';
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_conversation_member_update_permissions ON public.conversation_members;
+CREATE TRIGGER trg_enforce_conversation_member_update_permissions
+    BEFORE UPDATE ON public.conversation_members
+    FOR EACH ROW EXECUTE FUNCTION public.enforce_conversation_member_update_permissions();
+
+-- Keep messages.status monotonically synchronized when message_receipts rows are inserted/updated
+CREATE OR REPLACE FUNCTION public.sync_message_receipt_status()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+    IF NEW.read_at IS NOT NULL THEN
+        UPDATE public.messages
+        SET status = 'READ', updated_at = now()
+        WHERE id = NEW.message_id
+          AND sender_id <> NEW.user_id
+          AND status IN ('PENDING', 'SENT', 'DELIVERED');
+    ELSIF NEW.delivered_at IS NOT NULL THEN
+        UPDATE public.messages
+        SET status = 'DELIVERED', updated_at = now()
+        WHERE id = NEW.message_id
+          AND sender_id <> NEW.user_id
+          AND status IN ('PENDING', 'SENT');
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sync_message_receipt_status ON public.message_receipts;
+CREATE TRIGGER trg_sync_message_receipt_status
+    AFTER INSERT OR UPDATE ON public.message_receipts
+    FOR EACH ROW EXECUTE FUNCTION public.sync_message_receipt_status();
+
+-- Auto-bootstrap profile row on new auth.users signup (resilient to username/peer_id collisions)
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -61,11 +187,23 @@ DECLARE
     meta_fp text;
     meta_username text;
 BEGIN
-    meta_name := COALESCE(NULLIF(trim(NEW.raw_user_meta_data ->> 'display_name'), ''), split_part(NEW.email, '@', 1), 'Rabit User');
+    meta_name := COALESCE(NULLIF(trim(NEW.raw_user_meta_data ->> 'display_name'), ''), NULLIF(split_part(COALESCE(NEW.email, ''), '@', 1), ''), 'Rabit User');
     meta_peer_id := COALESCE(NULLIF(trim(NEW.raw_user_meta_data ->> 'peer_id'), ''), 'RBT-' || upper(substr(replace(NEW.id::text, '-', ''), 1, 16)));
     meta_pub_key := COALESCE(NULLIF(trim(NEW.raw_user_meta_data ->> 'public_key_b64'), ''), '');
     meta_fp := COALESCE(NULLIF(trim(NEW.raw_user_meta_data ->> 'fingerprint'), ''), 'PENDING');
     meta_username := NULLIF(lower(trim(NEW.raw_user_meta_data ->> 'username')), '');
+
+    IF meta_username IS NOT NULL AND EXISTS (
+        SELECT 1 FROM public.profiles p WHERE lower(p.username) = meta_username AND p.id <> NEW.id
+    ) THEN
+        meta_username := NULL;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM public.profiles p WHERE p.peer_id = meta_peer_id AND p.id <> NEW.id
+    ) THEN
+        meta_peer_id := 'RBT-' || upper(substr(replace(NEW.id::text, '-', ''), 1, 16));
+    END IF;
 
     INSERT INTO public.profiles (
         id, username, display_name, bio, peer_id, public_key_b64, fingerprint, is_online, last_seen_at
@@ -141,7 +279,7 @@ BEGIN
 END;
 $$;
 
--- Atomic Group Conversation Creation with Per-Member Wrapped E2EE Keys
+-- Atomic Group Conversation Creation with Per-Member Wrapped E2EE Keys (idempotent on retry)
 CREATE OR REPLACE FUNCTION public.create_group_conversation(
     p_client_conv_id text,
     p_title text,
@@ -162,8 +300,22 @@ BEGIN
     IF v_me IS NULL THEN
         RAISE EXCEPTION 'Authentication required';
     END IF;
+    IF p_client_conv_id IS NULL OR char_length(trim(p_client_conv_id)) = 0 THEN
+        RAISE EXCEPTION 'Group client_conv_id required';
+    END IF;
     IF p_title IS NULL OR char_length(trim(p_title)) = 0 THEN
         RAISE EXCEPTION 'Group title required';
+    END IF;
+
+    SELECT * INTO v_conv
+    FROM public.conversations
+    WHERE client_conv_id = p_client_conv_id;
+
+    IF FOUND THEN
+        IF NOT public.is_conversation_member(v_conv.id, v_me) THEN
+            RAISE EXCEPTION 'Group identifier already belongs to another conversation';
+        END IF;
+        RETURN v_conv;
     END IF;
 
     INSERT INTO public.conversations (client_conv_id, is_group, title, created_by)
@@ -184,7 +336,7 @@ BEGIN
 
     IF p_member_ids IS NOT NULL THEN
         FOREACH v_uid IN ARRAY p_member_ids LOOP
-            IF v_uid IS NOT NULL AND v_uid <> v_me THEN
+            IF v_uid IS NOT NULL AND v_uid <> v_me AND EXISTS (SELECT 1 FROM public.profiles WHERE id = v_uid) THEN
                 INSERT INTO public.conversation_members (
                     conversation_id, user_id, role, encrypted_group_key, key_sender_public_key_b64
                 )
@@ -204,25 +356,36 @@ BEGIN
 END;
 $$;
 
--- Search public profiles by username, display_name, or Rabit Peer ID
+-- Search public profiles by username, display_name, or Rabit Peer ID (escapes LIKE wildcards)
 CREATE OR REPLACE FUNCTION public.search_profiles(p_query text)
 RETURNS SETOF public.profiles
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
 SET search_path = public
 AS $$
+DECLARE
+    v_escaped text;
+    v_clean text;
+BEGIN
+    IF auth.uid() IS NULL OR p_query IS NULL OR char_length(trim(p_query)) < 2 THEN
+        RETURN;
+    END IF;
+    v_clean := trim(p_query);
+    v_escaped := replace(replace(replace(lower(v_clean), '\', '\\'), '%', '\%'), '_', '\_');
+
+    RETURN QUERY
     SELECT p.*
     FROM public.profiles p
-    WHERE auth.uid() IS NOT NULL
-      AND p.id <> auth.uid()
+    WHERE p.id <> auth.uid()
       AND (
-          lower(COALESCE(p.username, '')) LIKE '%' || lower(trim(p_query)) || '%'
-          OR lower(p.display_name) LIKE '%' || lower(trim(p_query)) || '%'
-          OR upper(p.peer_id) = upper(trim(p_query))
+          lower(COALESCE(p.username, '')) LIKE '%' || v_escaped || '%' ESCAPE '\'
+          OR lower(p.display_name) LIKE '%' || v_escaped || '%' ESCAPE '\'
+          OR upper(p.peer_id) = upper(v_clean)
       )
     ORDER BY p.is_online DESC, p.last_seen_at DESC
     LIMIT 25;
+END;
 $$;
 
 -- Mark incoming messages in a conversation as READ and record receipts
@@ -266,7 +429,7 @@ BEGIN
 END;
 $$;
 
--- Purge expired disappearing messages
+-- Purge expired disappearing messages (scoped to caller's conversations when invoked by authenticated user)
 CREATE OR REPLACE FUNCTION public.purge_expired_messages()
 RETURNS integer
 LANGUAGE plpgsql
@@ -274,12 +437,27 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
+    v_me uuid := auth.uid();
     v_deleted integer := 0;
 BEGIN
     DELETE FROM public.messages
     WHERE expires_at IS NOT NULL
-      AND expires_at <= now();
+      AND expires_at <= now()
+      AND (v_me IS NULL OR public.is_conversation_member(conversation_id, v_me));
     GET DIAGNOSTICS v_deleted = ROW_COUNT;
     RETURN v_deleted;
 END;
 $$;
+
+-- Restrict RPC execute permissions explicitly
+REVOKE ALL ON FUNCTION public.create_or_get_direct_conversation(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.create_group_conversation(text, text, uuid[], jsonb, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.search_profiles(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.mark_conversation_messages_read(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.purge_expired_messages() FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION public.create_or_get_direct_conversation(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.create_group_conversation(text, text, uuid[], jsonb, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.search_profiles(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.mark_conversation_messages_read(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.purge_expired_messages() TO authenticated;

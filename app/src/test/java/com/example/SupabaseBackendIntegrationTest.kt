@@ -381,9 +381,18 @@ class SupabaseBackendIntegrationTest {
                 rlsSql.contains("on public.$table", ignoreCase = true)
             )
         }
+        assertTrue(schemaSql.contains("idx_messages_conv_client_ts"))
+        assertTrue(schemaSql.contains("REPLICA IDENTITY FULL"))
         assertTrue(rlsSql.contains("realtime.messages"))
+        assertTrue(rlsSql.contains("conversation_members_insert_admin_or_creator"))
         assertTrue(storageSql.contains("storage.objects"))
         assertTrue(rpcsSql.contains("create_or_get_direct_conversation"))
+        assertTrue(rpcsSql.contains("enforce_message_update_permissions"))
+        assertTrue(rpcsSql.contains("enforce_conversation_member_update_permissions"))
+        assertTrue(rpcsSql.contains("sync_message_receipt_status"))
+
+        val verifySqlFile = File(supabaseDir, "tests/01_verify_schema_rls_realtime.sql")
+        assertTrue("Missing SQL verification test script", verifySqlFile.exists())
 
         val allBackendFiles = supabaseDir.walkTopDown().filter { it.isFile }.toList()
         allBackendFiles.forEach { file ->
