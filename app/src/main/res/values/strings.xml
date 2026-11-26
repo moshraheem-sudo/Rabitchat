@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Rabit</string>
+    <string name="notification_channel_messages_name">Encrypted Messages</string>
+    <string name="notification_channel_messages_desc">Local zero-content alerts for incoming peer-to-peer messages</string>
+    <string name="notification_channel_calls_name">Direct P2P Calls</string>
+    <string name="notification_channel_calls_desc">Incoming direct peer-to-peer audio and video calls</string>
+    <string name="notification_private_title">Rabit</string>
+    <string name="notification_private_body">New encrypted message received directly</string>
+</resources>

@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">رابط</string>
+    <string name="notification_channel_messages_name">الرسائل المشفرة</string>
+    <string name="notification_channel_messages_desc">تنبيهات محلية بدون محتوى للرسائل الواردة مباشرة</string>
+    <string name="notification_channel_calls_name">مكالمات مباشرة P2P</string>
+    <string name="notification_channel_calls_desc">مكالمات صوتية ومرئية مباشرة ومشفرة</string>
+    <string name="notification_private_title">رابط</string>
+    <string name="notification_private_body">وصلت رسالة مشفرة جديدة مباشرة إلى جهازك</string>
+</resources>

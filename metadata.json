@@ -1,0 +1,6 @@
+{
+  "name": "Rabit",
+  "description": "Decentralized peer-to-peer end-to-end encrypted messenger with zero cloud message storage, local SQLCipher encrypted database protected by Android Keystore, direct WebRTC chat/files/voice/video calls, LAN discovery, and Arabic RTL & English support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
