@@ -6,6 +6,8 @@ import com.example.BuildConfig
 import com.example.crypto.KeystoreCryptoManager
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.Auth
+import io.github.jan.supabase.auth.CodeVerifierCache
+import io.github.jan.supabase.auth.MemoryCodeVerifierCache
 import io.github.jan.supabase.auth.MemorySessionManager
 import io.github.jan.supabase.auth.SessionManager
 import io.github.jan.supabase.auth.user.UserSession
@@ -129,6 +131,8 @@ object SupabaseConfig {
         return synchronized(this) {
             cachedClient ?: runCatching {
                 createClient(currentUrl(), currentPublishableKey())
+            }.onFailure { err ->
+                android.util.Log.e("SupabaseConfig", "Failed to initialize SupabaseClient", err)
             }.getOrNull()?.also {
                 cachedClient = it
             }
@@ -142,6 +146,11 @@ object SupabaseConfig {
             EncryptedPrefsSessionManager(ctx, crypto)
         } else {
             MemorySessionManager()
+        }
+        val verifierCache: CodeVerifierCache = if (ctx != null && crypto != null) {
+            EncryptedPrefsCodeVerifierCache(ctx, crypto)
+        } else {
+            MemoryCodeVerifierCache()
         }
 
         return createSupabaseClient(
@@ -160,6 +169,7 @@ object SupabaseConfig {
                 host = "auth-callback"
                 alwaysAutoRefresh = true
                 sessionManager = sessionMgr
+                codeVerifierCache = verifierCache
             }
             install(Postgrest)
             install(Realtime)
@@ -288,6 +298,35 @@ object SupabaseConfig {
         override suspend fun deleteSession() {
             runCatching {
                 prefs.edit().remove(SESSION_KEY).apply()
+            }
+        }
+    }
+
+    private class EncryptedPrefsCodeVerifierCache(
+        context: Context,
+        private val crypto: KeystoreCryptoManager
+    ) : CodeVerifierCache {
+        private val prefs = context.getSharedPreferences(SESSION_PREFS_NAME, Context.MODE_PRIVATE)
+
+        override suspend fun saveCodeVerifier(codeVerifier: String) {
+            runCatching {
+                val sealed = crypto.sealWithKeystore(codeVerifier.toByteArray(Charsets.UTF_8))
+                val encoded = Base64.encodeToString(sealed, Base64.NO_WRAP)
+                prefs.edit().putString("sealed_code_verifier_v1", encoded).apply()
+            }
+        }
+
+        override suspend fun loadCodeVerifier(): String? {
+            return runCatching {
+                val encoded = prefs.getString("sealed_code_verifier_v1", null) ?: return null
+                val sealed = Base64.decode(encoded, Base64.NO_WRAP)
+                crypto.unsealWithKeystore(sealed).toString(Charsets.UTF_8)
+            }.getOrNull()
+        }
+
+        override suspend fun deleteCodeVerifier() {
+            runCatching {
+                prefs.edit().remove("sealed_code_verifier_v1").apply()
             }
         }
     }

@@ -52,6 +52,13 @@ class ExampleRobolectricTest {
   @Test
   fun `supabase client initializes cleanly from build config`() {
     runBlocking {
+      val direct = SupabaseConfig.createClient(
+        url = SupabaseConfig.currentUrl(),
+        publishableKey = SupabaseConfig.currentPublishableKey()
+      )
+      assertNotNull(direct)
+      direct.close()
+
       val client = SupabaseConfig.getClientOrNull()
       assertNotNull(client)
     }
