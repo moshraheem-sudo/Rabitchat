@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.RabitApplication
+import com.example.data.local.CallLogEntity
 import com.example.data.local.ConversationEntity
 import com.example.data.local.GroupMemberEntity
 import com.example.data.local.LocalIdentityEntity
@@ -13,6 +14,11 @@ import com.example.data.local.MessageType
 import com.example.data.local.PeerContactEntity
 import com.example.data.local.RabitDatabase
 import com.example.data.local.UserSettings
+import com.example.data.remote.CloudSyncStatus
+import com.example.data.remote.ProfileDto
+import com.example.data.remote.SupabaseAuthState
+import com.example.data.remote.SupabaseConnectionStatus
+import com.example.data.remote.SupabaseRealtimeStatus
 import com.example.media.PlaybackState
 import com.example.media.StorageBreakdown
 import com.example.p2p.ActiveCallState
@@ -81,6 +87,26 @@ class RabitViewModel(application: Application) : AndroidViewModel(application) {
     val remoteVideoTrack: StateFlow<VideoTrack?> = repo.remoteVideoTrack
     val fileTransferProgress: StateFlow<Map<String, Float>> = repo.fileTransferProgress
     val voicePlaybackState: StateFlow<PlaybackState> = repo.voicePlaybackState
+
+    val supabaseAuthState: StateFlow<SupabaseAuthState> = repo.supabaseAuthState
+    val supabaseRealtimeStatus: StateFlow<SupabaseRealtimeStatus> = repo.supabaseRealtimeStatus
+    val supabaseSyncStatus: StateFlow<CloudSyncStatus> = repo.supabaseSyncStatus
+    val supabaseConnectionStatus: StateFlow<SupabaseConnectionStatus> = repo.supabaseConnectionStatus
+    val onlineSupabaseUsers: StateFlow<Set<String>> = repo.onlineSupabaseUsers
+    val callLogs: StateFlow<List<CallLogEntity>> = repo.callLogsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _supabaseAuthBusy = MutableStateFlow(false)
+    val supabaseAuthBusy: StateFlow<Boolean> = _supabaseAuthBusy.asStateFlow()
+
+    private val _supabaseAuthError = MutableStateFlow<String?>(null)
+    val supabaseAuthError: StateFlow<String?> = _supabaseAuthError.asStateFlow()
+
+    private val _remoteSearchResults = MutableStateFlow<List<ProfileDto>>(emptyList())
+    val remoteSearchResults: StateFlow<List<ProfileDto>> = _remoteSearchResults.asStateFlow()
+
+    private val _isSearchingRemote = MutableStateFlow(false)
+    val isSearchingRemote: StateFlow<Boolean> = _isSearchingRemote.asStateFlow()
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -155,11 +181,131 @@ class RabitViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateProfile(displayName: String, bio: String, savedNotice: String) {
+    fun updateProfile(displayName: String, bio: String, savedNotice: String, username: String? = null) {
         viewModelScope.launch {
-            repo.updateProfile(displayName, bio)
+            repo.updateProfile(displayName, bio, username)
             _myInviteLink.value = repo.buildMyInviteLink()
             _snackbarMessage.value = savedNotice
+        }
+    }
+
+    fun clearAuthError() {
+        _supabaseAuthError.value = null
+    }
+
+    fun supabaseSignUp(
+        email: String,
+        password: String,
+        displayName: String,
+        bio: String,
+        username: String?,
+        onSuccess: () -> Unit = {}
+    ) {
+        if (_supabaseAuthBusy.value) return
+        _supabaseAuthBusy.value = true
+        _supabaseAuthError.value = null
+        viewModelScope.launch {
+            val res = repo.supabaseSignUp(email, password, displayName, bio, username)
+            _supabaseAuthBusy.value = false
+            res.onSuccess {
+                _myInviteLink.value = repo.buildMyInviteLink()
+                onSuccess()
+            }.onFailure { err ->
+                _supabaseAuthError.value = err.message ?: "Sign up failed"
+            }
+        }
+    }
+
+    fun supabaseSignIn(
+        email: String,
+        password: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        if (_supabaseAuthBusy.value) return
+        _supabaseAuthBusy.value = true
+        _supabaseAuthError.value = null
+        viewModelScope.launch {
+            val res = repo.supabaseSignIn(email, password)
+            _supabaseAuthBusy.value = false
+            res.onSuccess {
+                _myInviteLink.value = repo.buildMyInviteLink()
+                onSuccess()
+            }.onFailure { err ->
+                _supabaseAuthError.value = err.message ?: "Sign in failed"
+            }
+        }
+    }
+
+    fun supabaseSendPasswordReset(email: String, successNotice: String) {
+        if (_supabaseAuthBusy.value) return
+        _supabaseAuthBusy.value = true
+        _supabaseAuthError.value = null
+        viewModelScope.launch {
+            val res = repo.supabaseSendPasswordReset(email)
+            _supabaseAuthBusy.value = false
+            res.onSuccess {
+                _snackbarMessage.value = successNotice
+            }.onFailure { err ->
+                _supabaseAuthError.value = err.message ?: "Password reset failed"
+            }
+        }
+    }
+
+    fun supabaseSignOut() {
+        viewModelScope.launch {
+            repo.supabaseSignOut().onFailure { err ->
+                _snackbarMessage.value = err.message ?: "Sign out failed"
+            }
+        }
+    }
+
+    fun searchRemoteUsers(query: String) {
+        val q = query.trim()
+        if (q.length < 2) {
+            _remoteSearchResults.value = emptyList()
+            return
+        }
+        _isSearchingRemote.value = true
+        viewModelScope.launch {
+            repo.searchSupabaseProfiles(q).onSuccess { list ->
+                _remoteSearchResults.value = list
+            }.onFailure { err ->
+                _snackbarMessage.value = err.message ?: "Search failed"
+            }
+            _isSearchingRemote.value = false
+        }
+    }
+
+    fun clearRemoteSearch() {
+        _remoteSearchResults.value = emptyList()
+    }
+
+    fun addRemoteContact(profile: ProfileDto, onAdded: (String) -> Unit) {
+        viewModelScope.launch {
+            val conv = repo.addSupabaseProfileContact(profile)
+            onAdded(conv.conversationId)
+        }
+    }
+
+    fun syncNow() {
+        viewModelScope.launch {
+            repo.syncSupabaseNow()
+        }
+    }
+
+    fun checkSupabaseConnection() {
+        viewModelScope.launch {
+            repo.checkSupabaseConnection()
+        }
+    }
+
+    fun uploadAvatar(uri: Uri, savedNotice: String) {
+        viewModelScope.launch {
+            repo.uploadMyAvatar(uri).onSuccess {
+                _snackbarMessage.value = savedNotice
+            }.onFailure { err ->
+                _snackbarMessage.value = err.message ?: "Avatar upload failed"
+            }
         }
     }
 

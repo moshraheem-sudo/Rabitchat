@@ -181,11 +181,20 @@ class KeystoreCryptoManager(private val context: Context) {
     fun getOrCreateDatabasePassphrase(): ByteArray {
         val file = File(context.filesDir, DB_KEY_FILE)
         if (file.exists()) {
-            return unsealWithKeystore(file.readBytes())
+            val unsealed = runCatching { unsealWithKeystore(file.readBytes()) }.getOrNull()
+            if (unsealed != null && unsealed.isNotEmpty()) {
+                return unsealed
+            }
+            // Keystore alias was invalidated (e.g., OS upgrade/restore) or blob corrupted: back up and rotate cleanly
+            runCatching {
+                val backup = File(context.filesDir, "$DB_KEY_FILE.bak")
+                if (backup.exists()) backup.delete()
+                file.renameTo(backup)
+            }
         }
         val rawPassphrase = ByteArray(32).also { secureRandom.nextBytes(it) }
         val hexKey = rawPassphrase.joinToString("") { "%02x".format(it) }.toByteArray(Charsets.UTF_8)
-        file.writeBytes(sealWithKeystore(hexKey))
+        runCatching { file.writeBytes(sealWithKeystore(hexKey)) }
         return hexKey
     }
 

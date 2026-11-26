@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -66,6 +67,9 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
+import com.example.data.remote.CloudSyncStatus
+import com.example.data.remote.SupabaseAuthState
+import com.example.data.remote.SupabaseRealtimeStatus
 import com.example.p2p.PeerLinkState
 import com.example.p2p.SignalingRelayStatus
 import com.example.ui.components.PeerAvatar
@@ -83,9 +87,13 @@ fun ChatsScreen(
     typingPeers: Map<String, Boolean>,
     lanActive: Boolean,
     signalingStatus: SignalingRelayStatus,
+    supabaseAuthState: SupabaseAuthState = SupabaseAuthState.NotConfigured,
+    supabaseRealtimeStatus: SupabaseRealtimeStatus = SupabaseRealtimeStatus.NOT_CONFIGURED,
+    supabaseSyncStatus: CloudSyncStatus = CloudSyncStatus.LOCAL_ONLY,
     searchQuery: String,
     searchResults: List<MessageEntity>,
     onSearchQueryChange: (String) -> Unit,
+    onSyncNow: () -> Unit = {},
     onOpenConversation: (String) -> Unit,
     onOpenQrScanner: () -> Unit,
     onGoToContacts: () -> Unit,
@@ -110,6 +118,12 @@ fun ChatsScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             val (statusColor, statusLabel) = when {
+                                supabaseAuthState is SupabaseAuthState.SignedIn &&
+                                    supabaseSyncStatus == CloudSyncStatus.SYNCING ->
+                                    StatusConnecting to strings.cloudSyncingBadge
+                                supabaseAuthState is SupabaseAuthState.SignedIn &&
+                                    supabaseRealtimeStatus == SupabaseRealtimeStatus.CONNECTED ->
+                                    StatusOnline to strings.cloudConnectedSyncedBadge
                                 signalingStatus == SignalingRelayStatus.CONNECTED ->
                                     StatusOnline to strings.relayConnectedBadge
                                 signalingStatus == SignalingRelayStatus.CONNECTING ->
@@ -126,12 +140,22 @@ fun ChatsScreen(
                             Text(
                                 text = statusLabel,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                 },
                 actions = {
+                    if (supabaseAuthState is SupabaseAuthState.SignedIn) {
+                        IconButton(
+                            onClick = onSyncNow,
+                            modifier = Modifier.testTag("chats_sync_now_button")
+                        ) {
+                            Icon(Icons.Rounded.Sync, contentDescription = strings.cloudSyncNowAction)
+                        }
+                    }
                     IconButton(
                         onClick = onOpenQrScanner,
                         modifier = Modifier.testTag("chats_scan_qr_button")

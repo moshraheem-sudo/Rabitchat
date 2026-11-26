@@ -4,6 +4,12 @@ import android.app.Application
 import com.example.crypto.KeystoreCryptoManager
 import com.example.data.local.AppPreferences
 import com.example.data.local.RabitDatabase
+import com.example.data.remote.SupabaseAuthService
+import com.example.data.remote.SupabaseChatService
+import com.example.data.remote.SupabaseConfig
+import com.example.data.remote.SupabaseRealtimeService
+import com.example.data.remote.SupabaseStorageService
+import com.example.data.remote.SupabaseSyncManager
 import com.example.data.repository.RabitRepository
 import com.example.media.EncryptedBackupManager
 import com.example.media.LocalNotificationHelper
@@ -20,6 +26,7 @@ class RabitApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         val cryptoManager = KeystoreCryptoManager(this)
+        SupabaseConfig.init(this, cryptoManager)
         val database = RabitDatabase.getInstance(this, cryptoManager)
         val preferences = AppPreferences(this)
         val mediaManager = VaultMediaManager(this)
@@ -28,6 +35,20 @@ class RabitApplication : Application() {
         val p2pEngine = WebRtcP2pEngine(this)
         val lanDiscovery = LanDiscoveryManager(this)
         val signalingClient = SignalingWebSocketClient()
+
+        val supabaseAuth = SupabaseAuthService()
+        val supabaseChat = SupabaseChatService()
+        val supabaseRealtime = SupabaseRealtimeService()
+        val supabaseStorage = SupabaseStorageService(cryptoManager)
+        val supabaseSync = SupabaseSyncManager(
+            database = database,
+            cryptoManager = cryptoManager,
+            mediaManager = mediaManager,
+            authService = supabaseAuth,
+            chatService = supabaseChat,
+            realtimeService = supabaseRealtime,
+            storageService = supabaseStorage
+        )
 
         repository = RabitRepository(
             context = this,
@@ -39,7 +60,8 @@ class RabitApplication : Application() {
             backupManager = backupManager,
             p2pEngine = p2pEngine,
             lanDiscovery = lanDiscovery,
-            signalingClient = signalingClient
+            signalingClient = signalingClient,
+            supabaseSync = supabaseSync
         )
     }
 
@@ -48,6 +70,7 @@ class RabitApplication : Application() {
         if (::repository.isInitialized) {
             repository.lanDiscovery.stop()
             repository.signalingClient.disconnect()
+            repository.supabaseSync.realtimeService.stopSession()
             repository.p2pEngine.shutdown()
         }
     }

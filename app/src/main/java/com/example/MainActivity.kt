@@ -3,6 +3,7 @@ package com.example
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
@@ -37,7 +38,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -70,6 +73,7 @@ import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.QrScannerScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StorageDashboardScreen
+import com.example.ui.screens.SupabaseAuthScreen
 import com.example.ui.theme.RabitTheme
 import com.example.ui.viewmodel.RabitViewModel
 import java.net.URLDecoder
@@ -83,6 +87,7 @@ private object Routes {
     const val SETTINGS = "settings"
     const val STORAGE = "storage"
     const val QR_SCANNER = "qr_scanner"
+    const val SUPABASE_AUTH = "supabase_auth"
     const val CHAT_DETAIL = "chat_detail/{conversationId}"
 
     fun chatDetail(conversationId: String): String {
@@ -153,6 +158,7 @@ private fun RabitAppRoot(
     val remoteVideo by viewModel.remoteVideoTrack.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    var showOnboardingCloudAuth by remember { mutableStateOf(false) }
 
     LaunchedEffect(snackbarMessage) {
         if (!snackbarMessage.isNullOrBlank()) {
@@ -169,11 +175,44 @@ private fun RabitAppRoot(
     }
 
     if (identity == null) {
-        IdentityOnboardingScreen(
-            currentLanguage = settings.language,
-            onToggleLanguage = { viewModel.setLanguage(it) },
-            onCreateIdentity = { name, bio -> viewModel.createIdentity(name, bio) }
-        )
+        if (showOnboardingCloudAuth) {
+            val authState by viewModel.supabaseAuthState.collectAsStateWithLifecycle()
+            val authBusy by viewModel.supabaseAuthBusy.collectAsStateWithLifecycle()
+            val authError by viewModel.supabaseAuthError.collectAsStateWithLifecycle()
+            val connStatus by viewModel.supabaseConnectionStatus.collectAsStateWithLifecycle()
+            BackHandler { showOnboardingCloudAuth = false }
+            SupabaseAuthScreen(
+                authState = authState,
+                isBusy = authBusy,
+                authError = authError,
+                connectionStatus = connStatus,
+                currentLanguage = settings.language,
+                showBackButton = true,
+                onToggleLanguage = { viewModel.setLanguage(it) },
+                onClearError = viewModel::clearAuthError,
+                onTestConnection = viewModel::checkSupabaseConnection,
+                onSignIn = { email, pass ->
+                    viewModel.supabaseSignIn(email, pass) { showOnboardingCloudAuth = false }
+                },
+                onSignUp = { email, pass, name, bio, uname ->
+                    viewModel.supabaseSignUp(email, pass, name, bio, uname) {
+                        showOnboardingCloudAuth = false
+                    }
+                },
+                onResetPassword = { email ->
+                    viewModel.supabaseSendPasswordReset(email, strings.cloudResetSentToast)
+                },
+                onContinueLocal = { showOnboardingCloudAuth = false },
+                onBack = { showOnboardingCloudAuth = false }
+            )
+        } else {
+            IdentityOnboardingScreen(
+                currentLanguage = settings.language,
+                onToggleLanguage = { viewModel.setLanguage(it) },
+                onCreateIdentity = { name, bio -> viewModel.createIdentity(name, bio) },
+                onOpenCloudAuth = { showOnboardingCloudAuth = true }
+            )
+        }
         return
     }
 
@@ -287,6 +326,9 @@ private fun RabitAppRoot(
                             val typingPeers by viewModel.typingPeers.collectAsStateWithLifecycle()
                             val lanActive by viewModel.lanDiscoveryActive.collectAsStateWithLifecycle()
                             val signalingStatus by viewModel.signalingStatus.collectAsStateWithLifecycle()
+                            val supabaseAuthState by viewModel.supabaseAuthState.collectAsStateWithLifecycle()
+                            val supabaseRealtimeStatus by viewModel.supabaseRealtimeStatus.collectAsStateWithLifecycle()
+                            val supabaseSyncStatus by viewModel.supabaseSyncStatus.collectAsStateWithLifecycle()
                             val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
                             val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
 
@@ -296,9 +338,13 @@ private fun RabitAppRoot(
                                 typingPeers = typingPeers,
                                 lanActive = lanActive,
                                 signalingStatus = signalingStatus,
+                                supabaseAuthState = supabaseAuthState,
+                                supabaseRealtimeStatus = supabaseRealtimeStatus,
+                                supabaseSyncStatus = supabaseSyncStatus,
                                 searchQuery = searchQuery,
                                 searchResults = searchResults,
                                 onSearchQueryChange = viewModel::setSearchQuery,
+                                onSyncNow = viewModel::syncNow,
                                 onOpenConversation = { id -> navController.navigate(Routes.chatDetail(id)) },
                                 onOpenQrScanner = { navController.navigate(Routes.QR_SCANNER) },
                                 onGoToContacts = { navigateToTab(Routes.CONTACTS) },
@@ -312,11 +358,27 @@ private fun RabitAppRoot(
                             val peers by viewModel.peers.collectAsStateWithLifecycle()
                             val peerLinkStates by viewModel.peerLinkStates.collectAsStateWithLifecycle()
                             val lanMap by viewModel.discoveredLanPeers.collectAsStateWithLifecycle()
+                            val supabaseAuthState by viewModel.supabaseAuthState.collectAsStateWithLifecycle()
+                            val remoteResults by viewModel.remoteSearchResults.collectAsStateWithLifecycle()
+                            val isSearchingRemote by viewModel.isSearchingRemote.collectAsStateWithLifecycle()
+                            val onlineSupabaseUsers by viewModel.onlineSupabaseUsers.collectAsStateWithLifecycle()
 
                             ContactsScreen(
                                 peers = peers,
                                 peerLinkStates = peerLinkStates,
                                 lanPeers = lanMap.values.toList(),
+                                supabaseAuthState = supabaseAuthState,
+                                remoteSearchResults = remoteResults,
+                                isSearchingRemote = isSearchingRemote,
+                                onlineSupabaseUsers = onlineSupabaseUsers,
+                                onSearchRemoteUsers = viewModel::searchRemoteUsers,
+                                onAddRemoteProfile = { profile ->
+                                    viewModel.addRemoteContact(profile) { convId ->
+                                        viewModel.clearRemoteSearch()
+                                        navController.navigate(Routes.chatDetail(convId))
+                                    }
+                                },
+                                onOpenSupabaseAuth = { navController.navigate(Routes.SUPABASE_AUTH) },
                                 onProcessLink = { link ->
                                     viewModel.processLink(link) { peerId ->
                                         navController.navigate(Routes.chatDetail(peerId))
@@ -353,25 +415,47 @@ private fun RabitAppRoot(
                         composable(Routes.PROFILE) {
                             val myId = identity ?: return@composable
                             val inviteLink by viewModel.myInviteLink.collectAsStateWithLifecycle()
+                            val supabaseAuthState by viewModel.supabaseAuthState.collectAsStateWithLifecycle()
+                            val supabaseSyncStatus by viewModel.supabaseSyncStatus.collectAsStateWithLifecycle()
 
                             ProfileScreen(
                                 identity = myId,
                                 inviteLink = inviteLink,
                                 isKeystoreActive = viewModel.isHardwareKeystoreAvailable,
                                 isSqlCipherActive = viewModel.isSqlCipherActive,
-                                onUpdateProfile = { name, bio ->
-                                    viewModel.updateProfile(name, bio, strings.savedToast)
+                                supabaseAuthState = supabaseAuthState,
+                                supabaseSyncStatus = supabaseSyncStatus,
+                                onUpdateProfile = { name, bio, username ->
+                                    viewModel.updateProfile(name, bio, strings.savedToast, username)
                                 },
+                                onOpenSupabaseAuth = { navController.navigate(Routes.SUPABASE_AUTH) },
+                                onSyncNow = viewModel::syncNow,
+                                onSignOutSupabase = viewModel::supabaseSignOut,
+                                onUploadAvatar = { uri -> viewModel.uploadAvatar(uri, strings.savedToast) },
                                 onCopied = { viewModel.postNotice(strings.copiedToast) }
                             )
                         }
 
                         composable(Routes.SETTINGS) {
                             val signalingStatus by viewModel.signalingStatus.collectAsStateWithLifecycle()
+                            val supabaseAuthState by viewModel.supabaseAuthState.collectAsStateWithLifecycle()
+                            val supabaseRealtimeStatus by viewModel.supabaseRealtimeStatus.collectAsStateWithLifecycle()
+                            val supabaseSyncStatus by viewModel.supabaseSyncStatus.collectAsStateWithLifecycle()
+                            val supabaseConnStatus by viewModel.supabaseConnectionStatus.collectAsStateWithLifecycle()
+                            val callLogs by viewModel.callLogs.collectAsStateWithLifecycle()
 
                             SettingsScreen(
                                 settings = settings,
                                 signalingStatus = signalingStatus,
+                                supabaseAuthState = supabaseAuthState,
+                                supabaseRealtimeStatus = supabaseRealtimeStatus,
+                                supabaseSyncStatus = supabaseSyncStatus,
+                                supabaseConnectionStatus = supabaseConnStatus,
+                                callLogs = callLogs,
+                                onOpenSupabaseAuth = { navController.navigate(Routes.SUPABASE_AUTH) },
+                                onSyncNow = viewModel::syncNow,
+                                onCheckSupabaseConnection = viewModel::checkSupabaseConnection,
+                                onSignOutSupabase = viewModel::supabaseSignOut,
                                 onLanguageChange = viewModel::setLanguage,
                                 onThemeChange = viewModel::setThemeMode,
                                 onReadReceiptsChange = viewModel::setReadReceipts,
@@ -387,6 +471,41 @@ private fun RabitAppRoot(
                                 onExportBackup = viewModel::exportBackup,
                                 onImportBackup = viewModel::importBackup,
                                 onCopied = { viewModel.postNotice(strings.copiedToast) }
+                            )
+                        }
+
+                        composable(Routes.SUPABASE_AUTH) {
+                            val authState by viewModel.supabaseAuthState.collectAsStateWithLifecycle()
+                            val authBusy by viewModel.supabaseAuthBusy.collectAsStateWithLifecycle()
+                            val authError by viewModel.supabaseAuthError.collectAsStateWithLifecycle()
+                            val connStatus by viewModel.supabaseConnectionStatus.collectAsStateWithLifecycle()
+                            val myId = identity
+
+                            SupabaseAuthScreen(
+                                authState = authState,
+                                isBusy = authBusy,
+                                authError = authError,
+                                connectionStatus = connStatus,
+                                currentLanguage = settings.language,
+                                initialDisplayName = myId?.displayName.orEmpty(),
+                                initialBio = myId?.bio.orEmpty(),
+                                showBackButton = true,
+                                onToggleLanguage = viewModel::setLanguage,
+                                onClearError = viewModel::clearAuthError,
+                                onTestConnection = viewModel::checkSupabaseConnection,
+                                onSignIn = { email, pass ->
+                                    viewModel.supabaseSignIn(email, pass) { navController.popBackStack() }
+                                },
+                                onSignUp = { email, pass, name, bio, uname ->
+                                    viewModel.supabaseSignUp(email, pass, name, bio, uname) {
+                                        navController.popBackStack()
+                                    }
+                                },
+                                onResetPassword = { email ->
+                                    viewModel.supabaseSendPasswordReset(email, strings.cloudResetSentToast)
+                                },
+                                onContinueLocal = { navController.popBackStack() },
+                                onBack = { navController.popBackStack() }
                             )
                         }
 

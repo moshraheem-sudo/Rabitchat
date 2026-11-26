@@ -24,7 +24,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DoneAll
@@ -40,6 +44,7 @@ import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.ScreenshotMonitor
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
@@ -74,10 +79,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.data.local.CallLogEntity
 import com.example.data.local.UserSettings
+import com.example.data.remote.CloudSyncStatus
+import com.example.data.remote.ConnectionErrorKind
+import com.example.data.remote.SupabaseAuthState
+import com.example.data.remote.SupabaseConnectionStatus
+import com.example.data.remote.SupabaseRealtimeStatus
 import com.example.p2p.SignalingRelayStatus
 import com.example.p2p.SignalingWebSocketClient
 import com.example.ui.components.copyToClipboard
+import com.example.ui.components.formatDateTimeShort
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.StatusOnline
@@ -87,6 +99,15 @@ import com.example.ui.theme.StatusOnline
 fun SettingsScreen(
     settings: UserSettings,
     signalingStatus: SignalingRelayStatus,
+    supabaseAuthState: SupabaseAuthState = SupabaseAuthState.NotConfigured,
+    supabaseRealtimeStatus: SupabaseRealtimeStatus = SupabaseRealtimeStatus.NOT_CONFIGURED,
+    supabaseSyncStatus: CloudSyncStatus = CloudSyncStatus.LOCAL_ONLY,
+    supabaseConnectionStatus: SupabaseConnectionStatus = SupabaseConnectionStatus.Idle,
+    callLogs: List<CallLogEntity> = emptyList(),
+    onOpenSupabaseAuth: () -> Unit = {},
+    onSyncNow: () -> Unit = {},
+    onCheckSupabaseConnection: () -> Unit = {},
+    onSignOutSupabase: () -> Unit = {},
     onLanguageChange: (String) -> Unit,
     onThemeChange: (String) -> Unit,
     onReadReceiptsChange: (Boolean) -> Unit,
@@ -109,6 +130,7 @@ fun SettingsScreen(
     var showNetworkDialog by remember { mutableStateOf(false) }
     var showWorkerCodeDialog by remember { mutableStateOf(false) }
     var showAuditDialog by remember { mutableStateOf(false) }
+    var showCallHistoryDialog by remember { mutableStateOf(false) }
     var pendingBackupMode by remember { mutableStateOf<String?>(null) }
     var pendingBackupPassphrase by remember { mutableStateOf("") }
     var showPassphraseDialog by remember { mutableStateOf(false) }
@@ -157,8 +179,10 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Live Security & P2P Readiness Overview Card
+            // Live Hybrid Security, Supabase Sync & P2P Readiness Overview Card
             val relayConnected = signalingStatus == SignalingRelayStatus.CONNECTED
+            val supabaseSignedIn = supabaseAuthState is SupabaseAuthState.SignedIn
+            val supabaseLive = supabaseSignedIn && supabaseRealtimeStatus == SupabaseRealtimeStatus.CONNECTED
             Card(
                 shape = RoundedCornerShape(22.dp),
                 colors = CardDefaults.cardColors(
@@ -189,7 +213,7 @@ fun SettingsScreen(
                     }
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = if (isArabic) "اتصال P2P مشفر وجاهز" else "Encrypted P2P Ready",
+                            text = if (isArabic) "تشفير E2EE هجين وجاهز" else "Hybrid E2EE Ready",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
@@ -201,14 +225,17 @@ fun SettingsScreen(
                                 modifier = Modifier
                                     .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(if (relayConnected) StatusOnline else Color(0xFFF59E0B))
+                                    .background(if (supabaseLive || relayConnected) StatusOnline else Color(0xFFF59E0B))
                             )
                             Text(
                                 text = when {
-                                    relayConnected && isArabic -> "الربط عبر الإنترنت نشط • 0 بايت في السحابة"
-                                    relayConnected -> "Internet relay live • 0 bytes in cloud"
-                                    isArabic -> "جارٍ تهيئة الربط عبر الإنترنت..."
-                                    else -> "Connecting internet relay..."
+                                    supabaseLive -> strings.cloudConnectedSyncedBadge
+                                    supabaseSignedIn && isArabic -> "مسجّل في Supabase (${supabaseSyncStatus.name})"
+                                    supabaseSignedIn -> "Supabase signed in (${supabaseSyncStatus.name})"
+                                    relayConnected && isArabic -> "الربط المباشر P2P نشط • وضع محلي"
+                                    relayConnected -> "Direct P2P relay live • Local mode"
+                                    isArabic -> "وضع محلي P2P / LAN"
+                                    else -> "Local P2P / LAN mode"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
@@ -216,6 +243,77 @@ fun SettingsScreen(
                         }
                     }
                 }
+            }
+
+            // Supabase Cloud Account & Call History Section
+            SettingsSectionCard(title = strings.cloudSyncTitle) {
+                if (supabaseAuthState is SupabaseAuthState.SignedIn) {
+                    SettingsActionRow(
+                        icon = Icons.Rounded.CloudDone,
+                        title = supabaseAuthState.email ?: supabaseAuthState.userId,
+                        subtitle = "${supabaseRealtimeStatus.name} • ${supabaseSyncStatus.name}",
+                        tag = "settings_supabase_sync_row",
+                        onClick = onSyncNow
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Sync,
+                        title = strings.cloudSyncNowAction,
+                        subtitle = if (isArabic) "مزامنة المحادثات والرسائل المشفرة الآن" else "Sync encrypted chats & messages now",
+                        tag = "settings_sync_now_row",
+                        onClick = onSyncNow
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    SettingsActionRow(
+                        icon = Icons.AutoMirrored.Rounded.Logout,
+                        title = strings.cloudAuthSignOut,
+                        subtitle = if (isArabic) "يبقى سجل المحادثات مشفراً محلياً" else "Local encrypted chat history stays intact",
+                        tag = "settings_signout_row",
+                        onClick = onSignOutSupabase
+                    )
+                } else {
+                    SettingsActionRow(
+                        icon = Icons.Rounded.CloudOff,
+                        title = strings.cloudOpenAuthAction,
+                        subtitle = if (supabaseAuthState is SupabaseAuthState.NotConfigured) {
+                            strings.cloudNotConfiguredTitle
+                        } else if (isArabic) {
+                            "سجّل دخولك لمزامنة المحادثات والبحث عن المستخدمين"
+                        } else {
+                            "Sign in for cloud sync & user discovery"
+                        },
+                        tag = "settings_open_auth_row",
+                        onClick = onOpenSupabaseAuth
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                val diagSubtitle = when (supabaseConnectionStatus) {
+                    is SupabaseConnectionStatus.Checking -> strings.serverDiagChecking
+                    is SupabaseConnectionStatus.Connected ->
+                        "${strings.serverDiagConnected} • ${supabaseConnectionStatus.latencyMs} ms"
+                    is SupabaseConnectionStatus.Error -> when (supabaseConnectionStatus.kind) {
+                        ConnectionErrorKind.TIMEOUT -> strings.serverDiagTimeout
+                        ConnectionErrorKind.HTTP_ERROR -> "${strings.serverDiagHttpError} (${supabaseConnectionStatus.httpCode ?: ""})"
+                        else -> "${strings.serverDiagNoInternet} (${supabaseConnectionStatus.details})"
+                    }
+                    is SupabaseConnectionStatus.NotConfigured -> strings.cloudNotConfiguredTitle
+                    is SupabaseConnectionStatus.Idle -> if (isArabic) "اضغط لاختبار الاتصال الحقيقي بخادم Supabase" else "Tap to test live Supabase server reachability"
+                }
+                SettingsActionRow(
+                    icon = Icons.Rounded.Public,
+                    title = strings.serverDiagTestAction,
+                    subtitle = diagSubtitle,
+                    tag = "settings_supabase_diag_row",
+                    onClick = onCheckSupabaseConnection
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                SettingsActionRow(
+                    icon = Icons.Rounded.Call,
+                    title = strings.callHistoryTitle,
+                    subtitle = "${callLogs.size}",
+                    tag = "settings_call_history_row",
+                    onClick = { showCallHistoryDialog = true }
+                )
             }
 
             // Layer 1: Appearance & Language
@@ -601,6 +699,49 @@ fun SettingsScreen(
         )
     }
 
+    if (showCallHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showCallHistoryDialog = false },
+            icon = { Icon(Icons.Rounded.Call, contentDescription = null) },
+            title = { Text(strings.callHistoryTitle) },
+            text = {
+                if (callLogs.isEmpty()) {
+                    Text(strings.callHistoryEmpty, style = MaterialTheme.typography.bodyMedium)
+                } else {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        callLogs.take(40).forEach { log ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(
+                                        text = "${log.peerName} (${log.callType} • ${log.direction})",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = "${log.status} • ${log.durationSeconds}s • ${formatDateTimeShort(log.startedAt)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showCallHistoryDialog = false }) {
+                    Text(strings.cancel)
+                }
+            }
+        )
+    }
+
     if (showAuditDialog) {
         AlertDialog(
             onDismissRequest = { showAuditDialog = false },
@@ -613,12 +754,14 @@ fun SettingsScreen(
                 ) {
                     Text(
                         text = "• License: GNU General Public License v3.0+ (GPL-3.0-or-later)\n" +
-                            "• Cloud Message Storage: 0 bytes (Zero Firebase/Supabase/Central DB)\n" +
+                            "• Cloud Backend: Supabase (Auth, PostgreSQL w/ strict RLS, Private Realtime Channels, Private Storage Buckets)\n" +
+                            "• Client-Side E2EE Before Upload: ECDH P-256 + HKDF-SHA256 + AES-256-GCM + ECDSA signatures (private keys never leave Android Keystore)\n" +
                             "• Local Database: Room + SQLCipher AES-256 (Key wrapped by Android Keystore)\n" +
-                            "• E2EE Transport: WebRTC DTLS-SRTP + ECDH P-256 + HKDF-SHA256 + AES-256-GCM + ECDSA signatures\n" +
+                            "• Direct Transport: WebRTC DTLS-SRTP + LAN mDNS + Optional Cloudflare Worker signaling\n" +
                             "• Backup Encryption: PBKDF2-HMAC-SHA256 (120,000 rounds) + AES-256-GCM\n" +
                             "• Permissions: Zero broad storage permissions (uses Android Photo Picker & SAF)\n\n" +
                             "Open-Source Libraries (GPL-3.0+ Compatible):\n" +
+                            "- supabase-kt & Ktor Client (MIT / Apache-2.0)\n" +
                             "- Stream WebRTC Android (BSD-3-Clause)\n" +
                             "- SQLCipher for Android (BSD-3-Clause)\n" +
                             "- ZXing Core (Apache-2.0)\n" +

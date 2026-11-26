@@ -14,6 +14,18 @@ import com.example.data.local.MessageType
 import com.example.data.local.PeerContactEntity
 import com.example.data.local.RabitDatabase
 import com.example.data.local.UserSettings
+import com.example.data.remote.CloudSyncStatus
+import com.example.data.remote.ConversationDto
+import com.example.data.remote.MessageDto
+import com.example.data.remote.ProfileDto
+import com.example.data.remote.SignalingBroadcastDto
+import com.example.data.remote.SupabaseAuthState
+import com.example.data.remote.SupabaseConnectionStatus
+import com.example.data.remote.SupabaseE2eeCodec
+import com.example.data.remote.SupabaseRealtimeService
+import com.example.data.remote.SupabaseRealtimeStatus
+import com.example.data.remote.SupabaseSyncManager
+import com.example.data.remote.TypingBroadcastDto
 import com.example.media.BackupSummary
 import com.example.media.EncryptedBackupManager
 import com.example.media.ImportedMediaFile
@@ -89,8 +101,9 @@ class RabitRepository(
     val backupManager: EncryptedBackupManager,
     val p2pEngine: WebRtcP2pEngine,
     val lanDiscovery: LanDiscoveryManager,
-    val signalingClient: SignalingWebSocketClient
-) : WebRtcP2pEngine.Listener {
+    val signalingClient: SignalingWebSocketClient,
+    val supabaseSync: SupabaseSyncManager
+) : WebRtcP2pEngine.Listener, SupabaseRealtimeService.Listener {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -103,11 +116,13 @@ class RabitRepository(
     val typingPeers: StateFlow<Map<String, Boolean>> = _typingPeers.asStateFlow()
 
     private val _activeOpenConversationId = MutableStateFlow<String?>(null)
+    private var activeCallId: String? = null
 
     val identityFlow: Flow<LocalIdentityEntity?> = database.identityDao().observeIdentity()
     val peersFlow: Flow<List<PeerContactEntity>> = database.peerDao().observeAllPeers()
     val conversationsFlow: Flow<List<ConversationEntity>> = database.conversationDao().observeAllConversations()
     val groupsFlow: Flow<List<ConversationEntity>> = database.conversationDao().observeGroups()
+    val callLogsFlow = database.callLogDao().observeCallLogs()
     val settingsFlow: Flow<UserSettings> = preferences.settingsFlow
     val disappearingTimersFlow: Flow<Map<String, Long>> = preferences.disappearingTimersFlow
     val pinnedMessagesFlow: Flow<Map<String, String>> = preferences.pinnedMessagesFlow
@@ -122,12 +137,73 @@ class RabitRepository(
     val lanDiscoveryActive: StateFlow<Boolean> = lanDiscovery.lanActive
     val signalingStatus: StateFlow<SignalingRelayStatus> = signalingClient.status
     val voicePlaybackState: StateFlow<PlaybackState> = mediaManager.playbackState
+    val supabaseAuthState: StateFlow<SupabaseAuthState> = supabaseSync.authState
+    val supabaseRealtimeStatus: StateFlow<SupabaseRealtimeStatus> = supabaseSync.realtimeStatus
+    val supabaseSyncStatus: StateFlow<CloudSyncStatus> = supabaseSync.syncStatus
+    val supabaseConnectionStatus: StateFlow<SupabaseConnectionStatus> = supabaseSync.connectionStatus
+    val onlineSupabaseUsers: StateFlow<Set<String>> = supabaseSync.onlineUserIds
 
     init {
         p2pEngine.setListener(this)
+        supabaseSync.realtimeService.setListener(this)
+        supabaseSync.setIncomingMessageCallback { entity, settings ->
+            if (_activeOpenConversationId.value == entity.conversationId) {
+                if (settings.readReceiptsEnabled) {
+                    database.conversationDao().getConversation(entity.conversationId)?.remoteConversationId?.let { uuid ->
+                        supabaseSync.chatService.markConversationRead(uuid)
+                    }
+                }
+            } else {
+                database.conversationDao().incrementUnread(entity.conversationId)
+                notificationHelper.showIncomingMessageNotification(
+                    conversationId = entity.conversationId,
+                    senderName = entity.senderName,
+                    previewText = entity.textContent.ifBlank { entity.fileName ?: entity.type },
+                    zeroContentMode = settings.zeroContentNotifications
+                )
+            }
+        }
         observeRuntimeConfiguration()
+        observeSupabaseSessionAndPresence()
         startOrderedPacketProcessor()
         startDisappearingMessageCleaner()
+    }
+
+    private fun observeSupabaseSessionAndPresence() {
+        scope.launch {
+            supabaseSync.authState.collect { auth ->
+                when (auth) {
+                    is SupabaseAuthState.SignedIn -> {
+                        val id = database.identityDao().getIdentity()
+                        if (id != null) {
+                            supabaseSync.syncIdentityAndStartRealtime(
+                                userId = auth.userId,
+                                email = auth.email,
+                                displayName = id.displayName,
+                                bio = id.bio,
+                                username = id.username
+                            )
+                        }
+                    }
+                    is SupabaseAuthState.SignedOut -> {
+                        supabaseSync.realtimeService.stopSession()
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        scope.launch {
+            supabaseSync.onlineUserIds.collect { onlineIds ->
+                val allPeers = database.peerDao().getAllPeers()
+                allPeers.forEach { p ->
+                    val uid = p.supabaseUserId ?: return@forEach
+                    val nowOnline = onlineIds.contains(uid)
+                    if (p.isOnline != nowOnline) {
+                        database.peerDao().updateOnlineByUserId(uid, nowOnline)
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -170,10 +246,12 @@ class RabitRepository(
     private fun observeRuntimeConfiguration() {
         scope.launch {
             settingsFlow.collect { settings ->
-                p2pEngine.updateSettings(settings)
-                val id = database.identityDao().getIdentity()
-                if (id != null) {
-                    syncDiscoveryAndSignaling(id, settings)
+                runCatching {
+                    p2pEngine.updateSettings(settings)
+                    val id = database.identityDao().getIdentity()
+                    if (id != null) {
+                        syncDiscoveryAndSignaling(id, settings)
+                    }
                 }
             }
         }
@@ -220,10 +298,24 @@ class RabitRepository(
         return entity
     }
 
-    suspend fun updateProfile(displayName: String, bio: String) {
+    suspend fun updateProfile(displayName: String, bio: String, username: String? = null) {
         val current = database.identityDao().getIdentity() ?: return
-        val updated = current.copy(displayName = displayName.trim(), bio = bio.trim())
+        val updated = current.copy(
+            displayName = displayName.trim(),
+            bio = bio.trim(),
+            username = username?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: current.username
+        )
         database.identityDao().upsertIdentity(updated)
+        val uid = supabaseSync.authService.currentUserId()
+        if (!uid.isNullOrBlank()) {
+            supabaseSync.syncIdentityAndStartRealtime(
+                userId = uid,
+                email = updated.email,
+                displayName = updated.displayName,
+                bio = updated.bio,
+                username = updated.username
+            )
+        }
         val settings = settingsFlow.first()
         if (settings.lanDiscoveryEnabled) {
             lanDiscovery.start(
@@ -233,6 +325,118 @@ class RabitRepository(
                 onIncomingLanOffer = { offer -> handleIncomingDirectOffer(offer, isLan = true) }
             )
         }
+    }
+
+    // ==================== Supabase Auth & Cloud Account ====================
+
+    suspend fun supabaseSignUp(
+        email: String,
+        password: String,
+        displayName: String,
+        bio: String,
+        username: String?
+    ): Result<String?> {
+        val local = database.identityDao().getIdentity() ?: createLocalIdentity(displayName, bio)
+        val res = supabaseSync.authService.signUpWithEmail(
+            email = email,
+            password = password,
+            displayName = displayName,
+            username = username,
+            peerId = local.peerId,
+            publicKeyBase64 = local.publicKeyBase64,
+            fingerprint = local.fingerprint
+        )
+        val userId = res.getOrNull()
+        if (!userId.isNullOrBlank()) {
+            supabaseSync.syncIdentityAndStartRealtime(
+                userId = userId,
+                email = email.trim(),
+                displayName = displayName.trim(),
+                bio = bio.trim(),
+                username = username?.trim()?.lowercase()
+            )
+        }
+        return res
+    }
+
+    suspend fun supabaseSignIn(email: String, password: String): Result<String> {
+        val res = supabaseSync.authService.signInWithEmail(email, password)
+        val userId = res.getOrNull()
+        if (!userId.isNullOrBlank()) {
+            val remoteProfile = supabaseSync.chatService.getProfileById(userId)
+            val existing = database.identityDao().getIdentity()
+            val name = remoteProfile?.displayName ?: existing?.displayName ?: email.substringBefore("@")
+            val bio = remoteProfile?.bio ?: existing?.bio.orEmpty()
+            val uname = remoteProfile?.username ?: existing?.username
+            supabaseSync.syncIdentityAndStartRealtime(
+                userId = userId,
+                email = email.trim(),
+                displayName = name,
+                bio = bio,
+                username = uname
+            )
+        }
+        return res
+    }
+
+    suspend fun supabaseSendPasswordReset(email: String): Result<Unit> =
+        supabaseSync.authService.sendPasswordReset(email)
+
+    suspend fun supabaseSignOut(): Result<Unit> {
+        val uid = supabaseSync.authService.currentUserId()
+        if (!uid.isNullOrBlank()) {
+            supabaseSync.chatService.updatePresence(uid, online = false)
+        }
+        supabaseSync.realtimeService.stopSession()
+        val res = supabaseSync.authService.signOut()
+        database.identityDao().getIdentity()?.let { id ->
+            database.identityDao().upsertIdentity(
+                id.copy(supabaseUserId = null, email = null)
+            )
+        }
+        return res
+    }
+
+    suspend fun searchSupabaseProfiles(query: String): Result<List<ProfileDto>> =
+        supabaseSync.chatService.searchProfiles(query)
+
+    suspend fun addSupabaseProfileContact(profile: ProfileDto): ConversationEntity =
+        supabaseSync.addRemoteProfileAsContact(profile)
+
+    suspend fun syncSupabaseNow() {
+        supabaseSync.syncAllFromServer()
+        supabaseSync.syncUnsyncedOutgoingMessages()
+    }
+
+    suspend fun checkSupabaseConnection(): SupabaseConnectionStatus =
+        supabaseSync.checkServerConnection()
+
+    suspend fun uploadMyAvatar(uri: Uri): Result<String> {
+        val uid = supabaseSync.authService.currentUserId()
+            ?: return Result.failure(IllegalStateException("Sign in to upload avatar"))
+        val imported = mediaManager.importFromUri(uri, "IMAGE")
+        val bytes = File(imported.localPath).readBytes()
+        val res = supabaseSync.storageService.uploadAvatar(uid, bytes)
+        res.onSuccess { remotePath ->
+            database.identityDao().getIdentity()?.let { id ->
+                val updated = id.copy(avatarLocalPath = imported.localPath, avatarRemotePath = remotePath)
+                database.identityDao().upsertIdentity(updated)
+                supabaseSync.chatService.upsertOwnProfile(
+                    ProfileDto(
+                        id = uid,
+                        username = updated.username,
+                        displayName = updated.displayName,
+                        bio = updated.bio,
+                        avatarPath = remotePath,
+                        peerId = updated.peerId,
+                        publicKeyB64 = updated.publicKeyBase64,
+                        fingerprint = updated.fingerprint,
+                        isOnline = true
+                    )
+                )
+            }
+        }
+        return res
     }
 
     suspend fun buildMyInviteLink(): String? {
@@ -381,19 +585,40 @@ class RabitRepository(
     }
 
     /**
-     * Initiates P2P connection via the optional zero-storage Cloudflare Worker signaling relay.
+     * Initiates P2P connection via Cloudflare Worker signaling relay AND/OR Supabase Realtime signaling.
      */
     suspend fun connectViaSignaling(targetPeerId: String): Boolean {
         val myId = database.identityDao().getIdentity() ?: return false
-        if (signalingStatus.value != SignalingRelayStatus.CONNECTED) return false
         val offerSdp = p2pEngine.createOfferSdp(targetPeerId, waitForIceGathering = false, isLan = false)
             ?: return false
-        return signalingClient.sendOffer(
-            toPeerId = targetPeerId,
-            sdp = offerSdp,
-            myPubKey = myId.publicKeyBase64,
-            myDisplayName = myId.displayName
-        )
+
+        var sentAny = false
+        if (signalingStatus.value == SignalingRelayStatus.CONNECTED) {
+            sentAny = signalingClient.sendOffer(
+                toPeerId = targetPeerId,
+                sdp = offerSdp,
+                myPubKey = myId.publicKeyBase64,
+                myDisplayName = myId.displayName
+            )
+        }
+        val peer = database.peerDao().getPeer(targetPeerId)
+        val myUid = supabaseSync.authService.currentUserId()
+        if (!myUid.isNullOrBlank() && !peer?.supabaseUserId.isNullOrBlank()) {
+            val rtOk = supabaseSync.realtimeService.sendSignalingFrame(
+                targetUserId = peer!!.supabaseUserId!!,
+                frame = SignalingBroadcastDto(
+                    type = "offer",
+                    fromUserId = myUid,
+                    fromPeerId = myId.peerId,
+                    fromName = myId.displayName,
+                    fromPubKey = myId.publicKeyBase64,
+                    toUserId = peer.supabaseUserId!!,
+                    sdp = offerSdp
+                )
+            )
+            if (rtOk) sentAny = true
+        }
+        return sentAny
     }
 
     private suspend fun handleIncomingDirectOffer(
@@ -564,24 +789,32 @@ class RabitRepository(
                 database.conversationDao().clearUnread(conversationId)
                 val settings = settingsFlow.first()
                 val conv = database.conversationDao().getConversation(conversationId)
-                if (conv != null && !conv.isGroup && conv.peerId != null) {
-                    if (p2pEngine.isPeerConnected(conv.peerId)) {
-                        if (settings.readReceiptsEnabled) {
-                            sendEncryptedDirectPacket(
-                                targetPeerId = conv.peerId,
-                                packetType = WirePacketType.READ_ACK,
-                                messageId = UUID.randomUUID().toString(),
-                                conversationId = conversationId,
-                                plainPayloadJson = JSONObject().put("readAt", System.currentTimeMillis()).toString()
-                            )
-                        }
-                    } else {
-                        // Automatically establish direct P2P channel when opening chat
-                        val lanPeer = discoveredLanPeers.value[conv.peerId]
-                        if (lanPeer != null) {
-                            connectToLanPeer(lanPeer)
-                        } else if (signalingStatus.value == SignalingRelayStatus.CONNECTED) {
-                            connectViaSignaling(conv.peerId)
+                if (conv != null) {
+                    if (settings.readReceiptsEnabled && !conv.remoteConversationId.isNullOrBlank()) {
+                        supabaseSync.chatService.markConversationRead(conv.remoteConversationId)
+                        supabaseSync.realtimeService.joinConversationRoom(conv.remoteConversationId)
+                    }
+                    if (!conv.isGroup && conv.peerId != null) {
+                        if (p2pEngine.isPeerConnected(conv.peerId)) {
+                            if (settings.readReceiptsEnabled) {
+                                sendEncryptedDirectPacket(
+                                    targetPeerId = conv.peerId,
+                                    packetType = WirePacketType.READ_ACK,
+                                    messageId = UUID.randomUUID().toString(),
+                                    conversationId = conversationId,
+                                    plainPayloadJson = JSONObject().put("readAt", System.currentTimeMillis()).toString()
+                                )
+                            }
+                        } else {
+                            // Automatically establish direct P2P channel when opening chat
+                            val lanPeer = discoveredLanPeers.value[conv.peerId]
+                            if (lanPeer != null) {
+                                connectToLanPeer(lanPeer)
+                            } else if (signalingStatus.value == SignalingRelayStatus.CONNECTED ||
+                                supabaseRealtimeStatus.value == SupabaseRealtimeStatus.CONNECTED
+                            ) {
+                                connectViaSignaling(conv.peerId)
+                            }
                         }
                     }
                 }
@@ -695,6 +928,19 @@ class RabitRepository(
             put("newText", cleaned)
         }.toString()
         fanOutControlPacket(conv, WirePacketType.EDIT, payload)
+
+        if (!supabaseSync.authService.currentUserId().isNullOrBlank()) {
+            val myId = database.identityDao().getIdentity()
+            val peer = conv.peerId?.let { database.peerDao().getPeer(it) }
+            if (myId != null) {
+                val enc = SupabaseE2eeCodec.encryptEditedTextForCloud(
+                    cryptoManager, myId, conv, peer?.publicKeyBase64, cleaned, msg
+                )
+                if (enc != null) {
+                    supabaseSync.chatService.updateMessageEdit(messageId, enc)
+                }
+            }
+        }
     }
 
     suspend fun deleteMessage(messageId: String) {
@@ -705,6 +951,9 @@ class RabitRepository(
         if (msg.isOutgoing) {
             val payload = JSONObject().put("targetMsgId", messageId).toString()
             fanOutControlPacket(conv, WirePacketType.DELETE, payload)
+            if (!supabaseSync.authService.currentUserId().isNullOrBlank()) {
+                supabaseSync.chatService.softDeleteMessage(messageId)
+            }
         }
     }
 
@@ -719,6 +968,9 @@ class RabitRepository(
             put("emoji", emoji)
         }.toString()
         fanOutControlPacket(conv, WirePacketType.REACTION, payload)
+        if (!supabaseSync.authService.currentUserId().isNullOrBlank()) {
+            supabaseSync.chatService.updateMessageReactions(messageId, updatedJson)
+        }
     }
 
     fun sendTypingIndicator(conversationId: String, isTyping: Boolean) {
@@ -728,6 +980,21 @@ class RabitRepository(
             val conv = database.conversationDao().getConversation(conversationId) ?: return@launch
             val payload = JSONObject().put("typing", isTyping).toString()
             fanOutControlPacket(conv, WirePacketType.TYPING, payload)
+
+            val myUid = supabaseSync.authService.currentUserId()
+            val myId = database.identityDao().getIdentity()
+            val convUuid = conv.remoteConversationId
+            if (!myUid.isNullOrBlank() && myId != null && !convUuid.isNullOrBlank()) {
+                supabaseSync.realtimeService.sendTypingBroadcast(
+                    TypingBroadcastDto(
+                        conversationUuid = convUuid,
+                        clientConvId = conv.conversationId,
+                        senderUserId = myUid,
+                        senderPeerId = myId.peerId,
+                        isTyping = isTyping
+                    )
+                )
+            }
         }
     }
 
@@ -763,23 +1030,55 @@ class RabitRepository(
     // ==================== Direct P2P Calls ====================
 
     fun startDirectCall(peerId: String, peerName: String, withVideo: Boolean) {
+        val callId = UUID.randomUUID().toString()
+        activeCallId = callId
         p2pEngine.startOutgoingCall(peerId, peerName, withVideo)
         scope.launch {
-            if (!p2pEngine.isPeerConnected(peerId) && signalingStatus.value == SignalingRelayStatus.CONNECTED) {
+            supabaseSync.recordCallLog(
+                callId = callId,
+                conversationId = peerId,
+                peerId = peerId,
+                peerName = peerName,
+                callType = if (withVideo) "video" else "audio",
+                direction = "outgoing",
+                status = "initiated"
+            )
+            if (!p2pEngine.isPeerConnected(peerId)) {
                 connectViaSignaling(peerId)
-                // Brief wait for P2P DataChannel to open before ringing
                 repeat(15) {
                     if (p2pEngine.isPeerConnected(peerId)) return@repeat
                     delay(200L)
                 }
             }
-            sendEncryptedDirectPacket(
+            val sentP2p = sendEncryptedDirectPacket(
                 targetPeerId = peerId,
                 packetType = WirePacketType.CALL_RING,
                 messageId = UUID.randomUUID().toString(),
                 conversationId = peerId,
-                plainPayloadJson = JSONObject().put("video", withVideo).toString()
+                plainPayloadJson = JSONObject().put("video", withVideo).put("callId", callId).toString()
             )
+            // Also notify callee via Supabase Realtime private signaling channel
+            val myUid = supabaseSync.authService.currentUserId()
+            val myId = database.identityDao().getIdentity()
+            val peerUid = database.peerDao().getPeer(peerId)?.supabaseUserId
+            if (!myUid.isNullOrBlank() && myId != null && !peerUid.isNullOrBlank()) {
+                supabaseSync.realtimeService.sendSignalingFrame(
+                    targetUserId = peerUid,
+                    frame = SignalingBroadcastDto(
+                        type = "call_ring",
+                        fromUserId = myUid,
+                        fromPeerId = myId.peerId,
+                        fromName = myId.displayName,
+                        fromPubKey = myId.publicKeyBase64,
+                        toUserId = peerUid,
+                        callId = callId,
+                        video = withVideo
+                    )
+                )
+            }
+            if (!sentP2p && peerUid.isNullOrBlank() && signalingStatus.value == SignalingRelayStatus.CONNECTED) {
+                signalingClient.sendWakePing(peerId)
+            }
         }
     }
 
@@ -787,6 +1086,9 @@ class RabitRepository(
         val peerId = activeCallState.value.peerId ?: return
         p2pEngine.acceptIncomingCall()
         scope.launch {
+            activeCallId?.let { cid ->
+                supabaseSync.chatService.updateCallLog(cid, status = "connected")
+            }
             sendEncryptedDirectPacket(
                 targetPeerId = peerId,
                 packetType = WirePacketType.CALL_ACCEPT,
@@ -794,14 +1096,44 @@ class RabitRepository(
                 conversationId = peerId,
                 plainPayloadJson = JSONObject().put("accepted", true).toString()
             )
+            val myUid = supabaseSync.authService.currentUserId()
+            val myId = database.identityDao().getIdentity()
+            val peerUid = database.peerDao().getPeer(peerId)?.supabaseUserId
+            if (!myUid.isNullOrBlank() && myId != null && !peerUid.isNullOrBlank()) {
+                supabaseSync.realtimeService.sendSignalingFrame(
+                    targetUserId = peerUid,
+                    frame = SignalingBroadcastDto(
+                        type = "call_accept",
+                        fromUserId = myUid,
+                        fromPeerId = myId.peerId,
+                        fromName = myId.displayName,
+                        toUserId = peerUid,
+                        callId = activeCallId
+                    )
+                )
+            }
         }
     }
 
     fun endDirectCall() {
-        val peerId = activeCallState.value.peerId
+        val snapshot = activeCallState.value
+        val peerId = snapshot.peerId
+        val durationSec = if (snapshot.startedAt > 0L) {
+            ((System.currentTimeMillis() - snapshot.startedAt) / 1000L).toInt().coerceAtLeast(0)
+        } else 0
+        val cid = activeCallId
+        activeCallId = null
         p2pEngine.endCall()
         if (peerId != null) {
             scope.launch {
+                if (cid != null) {
+                    supabaseSync.chatService.updateCallLog(
+                        callId = cid,
+                        status = "ended",
+                        endedAt = java.time.Instant.now().toString(),
+                        durationSeconds = durationSec
+                    )
+                }
                 sendEncryptedDirectPacket(
                     targetPeerId = peerId,
                     packetType = WirePacketType.CALL_END,
@@ -809,6 +1141,21 @@ class RabitRepository(
                     conversationId = peerId,
                     plainPayloadJson = JSONObject().put("ended", true).toString()
                 )
+                val myUid = supabaseSync.authService.currentUserId()
+                val myId = database.identityDao().getIdentity()
+                val peerUid = database.peerDao().getPeer(peerId)?.supabaseUserId
+                if (!myUid.isNullOrBlank() && myId != null && !peerUid.isNullOrBlank()) {
+                    supabaseSync.realtimeService.sendSignalingFrame(
+                        targetUserId = peerUid,
+                        frame = SignalingBroadcastDto(
+                            type = "call_end",
+                            fromUserId = myUid,
+                            fromPeerId = myId.peerId,
+                            toUserId = peerUid,
+                            callId = cid
+                        )
+                    )
+                }
             }
         }
     }
@@ -818,16 +1165,23 @@ class RabitRepository(
     // ==================== Delivery & Outbox Engine ====================
 
     private suspend fun deliverOutgoingMessage(conv: ConversationEntity, msg: MessageEntity) {
+        // 1. Always push client-side encrypted copy to Supabase when authenticated (guarantees async delivery)
+        val cloudSynced = if (!supabaseSync.authService.currentUserId().isNullOrBlank()) {
+            supabaseSync.syncOutgoingMessage(conv, msg)
+        } else false
+
+        // 2. Also deliver directly over live P2P DataChannel when peer is connected
         if (!conv.isGroup) {
             val targetPeerId = conv.peerId ?: return
             if (!p2pEngine.isPeerConnected(targetPeerId)) {
-                // Keep locally queued (PENDING) on sender device; actively initiate P2P via signaling or send wake ping
-                if (signalingClient.status.value == SignalingRelayStatus.CONNECTED &&
-                    !p2pEngine.hasPendingLocalOffer(targetPeerId)
-                ) {
-                    scope.launch { connectViaSignaling(targetPeerId) }
-                } else {
-                    signalingClient.sendWakePing(targetPeerId)
+                if (!cloudSynced) {
+                    if (signalingClient.status.value == SignalingRelayStatus.CONNECTED &&
+                        !p2pEngine.hasPendingLocalOffer(targetPeerId)
+                    ) {
+                        scope.launch { connectViaSignaling(targetPeerId) }
+                    } else {
+                        signalingClient.sendWakePing(targetPeerId)
+                    }
                 }
                 return
             }
@@ -847,7 +1201,6 @@ class RabitRepository(
                 database.messageDao().updateStatus(msg.messageId, MessageStatus.SENT)
             }
         } else {
-            // Decentralized Mesh Group fan-out to all currently connected members
             val myId = database.identityDao().getIdentity() ?: return
             val groupKey = conv.groupKeyBase64 ?: return
             val members = database.groupMemberDao().getMembers(conv.conversationId)
@@ -1065,6 +1418,26 @@ class RabitRepository(
                 candidate = candidate.sdp
             )
         }
+        scope.launch {
+            val myUid = supabaseSync.authService.currentUserId() ?: return@launch
+            val myId = database.identityDao().getIdentity() ?: return@launch
+            val peerUid = database.peerDao().getPeer(peerId)?.supabaseUserId ?: return@launch
+            val candJson = JSONObject().apply {
+                put("sdpMid", candidate.sdpMid ?: "0")
+                put("sdpMLineIndex", candidate.sdpMLineIndex)
+                put("candidate", candidate.sdp)
+            }.toString()
+            supabaseSync.realtimeService.sendSignalingFrame(
+                targetUserId = peerUid,
+                frame = SignalingBroadcastDto(
+                    type = "ice",
+                    fromUserId = myUid,
+                    fromPeerId = myId.peerId,
+                    toUserId = peerUid,
+                    candidate = candJson
+                )
+            )
+        }
     }
 
     override fun onRenegotiationOffer(peerId: String, sdp: String) {
@@ -1072,6 +1445,22 @@ class RabitRepository(
             val myId = database.identityDao().getIdentity() ?: return@launch
             if (signalingStatus.value == SignalingRelayStatus.CONNECTED) {
                 signalingClient.sendOffer(peerId, sdp, myId.publicKeyBase64, myId.displayName)
+            }
+            val myUid = supabaseSync.authService.currentUserId()
+            val peerUid = database.peerDao().getPeer(peerId)?.supabaseUserId
+            if (!myUid.isNullOrBlank() && !peerUid.isNullOrBlank()) {
+                supabaseSync.realtimeService.sendSignalingFrame(
+                    targetUserId = peerUid,
+                    frame = SignalingBroadcastDto(
+                        type = "offer",
+                        fromUserId = myUid,
+                        fromPeerId = myId.peerId,
+                        fromName = myId.displayName,
+                        fromPubKey = myId.publicKeyBase64,
+                        toUserId = peerUid,
+                        sdp = sdp
+                    )
+                )
             }
         }
     }
@@ -1433,6 +1822,134 @@ class RabitRepository(
 
     suspend fun importEncryptedBackup(uri: Uri, passphrase: String): BackupSummary =
         backupManager.importBackupFromUri(uri, passphrase)
+
+    // ==================== SupabaseRealtimeService.Listener ====================
+
+    override fun onRemoteMessageUpsert(message: MessageDto) {
+        scope.launch {
+            val settings = settingsFlow.first()
+            supabaseSync.ingestRemoteMessage(
+                dto = message,
+                notifyIfNew = true,
+                currentSettings = settings
+            )
+        }
+    }
+
+    override fun onRemoteConversationChanged(conversation: ConversationDto) {
+        scope.launch {
+            supabaseSync.realtimeService.joinConversationRoom(conversation.id)
+        }
+    }
+
+    override fun onRemoteTyping(typing: TypingBroadcastDto) {
+        _typingPeers.update { it + (typing.clientConvId to typing.isTyping) }
+        if (typing.isTyping) {
+            scope.launch {
+                delay(4_500L)
+                _typingPeers.update { it + (typing.clientConvId to false) }
+            }
+        }
+    }
+
+    override fun onRemoteSignalingFrame(frame: SignalingBroadcastDto) {
+        scope.launch {
+            val myId = database.identityDao().getIdentity() ?: return@launch
+            val myUid = supabaseSync.authService.currentUserId() ?: return@launch
+
+            if (frame.fromPubKey.isNotBlank()) {
+                val existing = database.peerDao().getPeer(frame.fromPeerId)
+                if (existing == null || existing.supabaseUserId.isNullOrBlank()) {
+                    addOrUpdateContact(
+                        peerId = frame.fromPeerId,
+                        displayName = frame.fromName.ifBlank { frame.fromPeerId.take(12) },
+                        publicKeyBase64 = frame.fromPubKey
+                    )
+                    database.peerDao().getPeer(frame.fromPeerId)?.let { p ->
+                        database.peerDao().upsertPeer(p.copy(supabaseUserId = frame.fromUserId))
+                    }
+                }
+            }
+
+            when (frame.type) {
+                "offer" -> {
+                    val sdp = frame.sdp ?: return@launch
+                    if (p2pEngine.hasPendingLocalOffer(frame.fromPeerId) && myId.peerId < frame.fromPeerId) {
+                        return@launch
+                    }
+                    val answerSdp = p2pEngine.acceptOfferAndCreateAnswer(
+                        peerId = frame.fromPeerId,
+                        remoteOfferSdp = sdp,
+                        waitForIceGathering = false,
+                        isLan = false
+                    ) ?: return@launch
+                    supabaseSync.realtimeService.sendSignalingFrame(
+                        targetUserId = frame.fromUserId,
+                        frame = SignalingBroadcastDto(
+                            type = "answer",
+                            fromUserId = myUid,
+                            fromPeerId = myId.peerId,
+                            fromName = myId.displayName,
+                            fromPubKey = myId.publicKeyBase64,
+                            toUserId = frame.fromUserId,
+                            sdp = answerSdp
+                        )
+                    )
+                }
+                "answer" -> {
+                    val sdp = frame.sdp ?: return@launch
+                    p2pEngine.acceptRemoteAnswer(frame.fromPeerId, sdp)
+                }
+                "ice" -> {
+                    val cand = frame.candidate ?: return@launch
+                    p2pEngine.addRemoteIceCandidate(frame.fromPeerId, cand)
+                }
+                "call_ring" -> {
+                    activeCallId = frame.callId
+                    val callerName = frame.fromName.ifBlank {
+                        database.peerDao().getPeer(frame.fromPeerId)?.displayName ?: frame.fromPeerId.take(12)
+                    }
+                    p2pEngine.onIncomingCallRing(frame.fromPeerId, callerName, frame.video)
+                }
+                "call_accept" -> {
+                    p2pEngine.markCallConnected()
+                    val offerSdp = p2pEngine.createCallRenegotiationOffer(frame.fromPeerId) ?: return@launch
+                    supabaseSync.realtimeService.sendSignalingFrame(
+                        targetUserId = frame.fromUserId,
+                        frame = SignalingBroadcastDto(
+                            type = "call_renegotiate_offer",
+                            fromUserId = myUid,
+                            fromPeerId = myId.peerId,
+                            toUserId = frame.fromUserId,
+                            sdp = offerSdp
+                        )
+                    )
+                }
+                "call_renegotiate_offer" -> {
+                    val offerSdp = frame.sdp ?: return@launch
+                    val answerSdp = p2pEngine.acceptCallRenegotiationOffer(frame.fromPeerId, offerSdp) ?: return@launch
+                    supabaseSync.realtimeService.sendSignalingFrame(
+                        targetUserId = frame.fromUserId,
+                        frame = SignalingBroadcastDto(
+                            type = "call_renegotiate_answer",
+                            fromUserId = myUid,
+                            fromPeerId = myId.peerId,
+                            toUserId = frame.fromUserId,
+                            sdp = answerSdp
+                        )
+                    )
+                }
+                "call_renegotiate_answer" -> {
+                    val answerSdp = frame.sdp ?: return@launch
+                    p2pEngine.acceptCallRenegotiationAnswer(frame.fromPeerId, answerSdp)
+                }
+                "call_end" -> {
+                    activeCallId = null
+                    p2pEngine.endCall()
+                }
+            }
+        }
+    }
 
     private fun formatDurationShort(durationMs: Long): String {
         val totalSec = (durationMs / 1000L).coerceAtLeast(1L)

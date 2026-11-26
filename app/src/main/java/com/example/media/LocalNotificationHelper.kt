@@ -27,7 +27,7 @@ class LocalNotificationHelper(private val context: Context) {
     }
 
     init {
-        createChannels()
+        runCatching { createChannels() }
     }
 
     private fun createChannels() {

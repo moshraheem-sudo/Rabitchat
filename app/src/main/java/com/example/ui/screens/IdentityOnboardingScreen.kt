@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Language
@@ -34,6 +35,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -60,7 +62,8 @@ import com.example.ui.i18n.LocalAppStrings
 fun IdentityOnboardingScreen(
     currentLanguage: String,
     onToggleLanguage: (String) -> Unit,
-    onCreateIdentity: (displayName: String, bio: String) -> Unit
+    onCreateIdentity: (displayName: String, bio: String) -> Unit,
+    onOpenCloudAuth: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     var displayName by rememberSaveable { mutableStateOf("") }
@@ -220,6 +223,22 @@ fun IdentityOnboardingScreen(
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = strings.createIdentityButton,
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onOpenCloudAuth,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("onboarding_cloud_auth_button")
+                ) {
+                    Icon(Icons.Rounded.CloudDone, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = strings.cloudOpenAuthAction,
                         style = MaterialTheme.typography.titleSmall
                     )
                 }

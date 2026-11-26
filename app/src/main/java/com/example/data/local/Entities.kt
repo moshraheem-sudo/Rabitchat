@@ -12,7 +12,12 @@ data class LocalIdentityEntity(
     val bio: String = "",
     val publicKeyBase64: String,
     val fingerprint: String,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val supabaseUserId: String? = null,
+    val email: String? = null,
+    val username: String? = null,
+    val avatarLocalPath: String? = null,
+    val avatarRemotePath: String? = null
 )
 
 @Entity(tableName = "peer_contacts")
@@ -26,7 +31,11 @@ data class PeerContactEntity(
     val lastSeenAt: Long = 0L,
     val addedAt: Long = System.currentTimeMillis(),
     val lastLanHost: String? = null,
-    val lastLanPort: Int? = null
+    val lastLanPort: Int? = null,
+    val supabaseUserId: String? = null,
+    val username: String? = null,
+    val avatarRemotePath: String? = null,
+    val isOnline: Boolean = false
 )
 
 @Entity(
@@ -34,16 +43,18 @@ data class PeerContactEntity(
     indices = [Index("lastMessageTimestamp")]
 )
 data class ConversationEntity(
-    @PrimaryKey val conversationId: String, // peerId for 1-on-1, or "grp_..." for mesh group
+    @PrimaryKey val conversationId: String, // peerId for 1-on-1, or "grp_..." for groups
     val title: String,
     val isGroup: Boolean = false,
     val peerId: String? = null, // non-null for direct 1-on-1
-    val groupKeyBase64: String? = null, // AES-256 key distributed P2P for mesh groups
+    val groupKeyBase64: String? = null, // AES-256 key distributed E2EE
     val lastMessagePreview: String = "",
     val lastMessageTimestamp: Long = System.currentTimeMillis(),
     val unreadCount: Int = 0,
     val pinned: Boolean = false,
-    val muted: Boolean = false
+    val muted: Boolean = false,
+    val remoteConversationId: String? = null, // Supabase conversations.id UUID
+    val avatarRemotePath: String? = null
 )
 
 @Entity(
@@ -68,10 +79,10 @@ object MessageType {
 }
 
 object MessageStatus {
-    const val PENDING = "PENDING"       // Queued locally on sender device (peer offline)
-    const val SENT = "SENT"             // Transmitted over P2P DataChannel
-    const val DELIVERED = "DELIVERED"   // Peer verified receipt via DELIVERY_ACK
-    const val READ = "READ"             // Peer opened conversation via READ_ACK
+    const val PENDING = "PENDING"       // Queued locally on sender device (offline)
+    const val SENT = "SENT"             // Transmitted over P2P or synced to Supabase
+    const val DELIVERED = "DELIVERED"   // Peer verified receipt
+    const val READ = "READ"             // Peer opened conversation
     const val FAILED = "FAILED"
 }
 
@@ -104,5 +115,27 @@ data class MessageEntity(
     val status: String = MessageStatus.PENDING,
     val isEdited: Boolean = false,
     val isDeleted: Boolean = false,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val remoteMessageId: String? = null,
+    val remoteStoragePath: String? = null,
+    val syncedToServer: Boolean = false,
+    val expiresAt: Long? = null
+)
+
+@Entity(
+    tableName = "call_logs",
+    indices = [Index("startedAt")]
+)
+data class CallLogEntity(
+    @PrimaryKey val callId: String,
+    val conversationId: String,
+    val peerId: String,
+    val peerName: String,
+    val callType: String, // "audio" or "video"
+    val direction: String, // "outgoing" or "incoming"
+    val status: String, // "initiated", "connected", "ended", "missed", "declined"
+    val startedAt: Long = System.currentTimeMillis(),
+    val endedAt: Long? = null,
+    val durationSeconds: Int = 0,
+    val syncedToServer: Boolean = false
 )

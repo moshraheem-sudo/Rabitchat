@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,12 +18,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.AddAPhoto
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -29,6 +38,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -48,6 +58,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.data.local.LocalIdentityEntity
+import com.example.data.remote.CloudSyncStatus
+import com.example.data.remote.SupabaseAuthState
 import com.example.ui.components.PeerAvatar
 import com.example.ui.components.QrCodeCard
 import com.example.ui.components.copyToClipboard
@@ -63,12 +75,26 @@ fun ProfileScreen(
     inviteLink: String?,
     isKeystoreActive: Boolean,
     isSqlCipherActive: Boolean,
-    onUpdateProfile: (displayName: String, bio: String) -> Unit,
+    supabaseAuthState: SupabaseAuthState = SupabaseAuthState.NotConfigured,
+    supabaseSyncStatus: CloudSyncStatus = CloudSyncStatus.LOCAL_ONLY,
+    onUpdateProfile: (displayName: String, bio: String, username: String?) -> Unit,
+    onOpenSupabaseAuth: () -> Unit = {},
+    onSyncNow: () -> Unit = {},
+    onSignOutSupabase: () -> Unit = {},
+    onUploadAvatar: (Uri) -> Unit = {},
     onCopied: () -> Unit
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
     var showEditDialog by remember { mutableStateOf(false) }
+
+    val avatarPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onUploadAvatar(uri)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -115,12 +141,34 @@ fun ProfileScreen(
                     PeerAvatar(
                         name = identity.displayName,
                         seed = identity.peerId,
-                        size = 72.dp
+                        size = 76.dp,
+                        avatarLocalPath = identity.avatarLocalPath
                     )
+                    if (supabaseAuthState is SupabaseAuthState.SignedIn) {
+                        TextButton(
+                            onClick = {
+                                avatarPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            modifier = Modifier.testTag("profile_upload_avatar_button")
+                        ) {
+                            Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(strings.cloudUploadAvatar, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
                     Text(
                         text = identity.displayName,
                         style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
                     )
+                    if (!identity.username.isNullOrBlank()) {
+                        Text(
+                            text = "@${identity.username}",
+                            style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     if (identity.bio.isNotBlank()) {
                         Text(
                             text = identity.bio,
@@ -253,6 +301,81 @@ fun ProfileScreen(
                 }
             }
 
+            // Supabase Cloud Account Card
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val signedIn = supabaseAuthState is SupabaseAuthState.SignedIn
+                        Icon(
+                            imageVector = if (signedIn) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
+                            contentDescription = null,
+                            tint = if (signedIn) StatusOnline else MaterialTheme.colorScheme.primary
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(strings.cloudSyncTitle, style = MaterialTheme.typography.titleSmall)
+                            val sub = when (supabaseAuthState) {
+                                is SupabaseAuthState.SignedIn ->
+                                    "${supabaseAuthState.email ?: supabaseAuthState.userId} • ${supabaseSyncStatus.name}"
+                                is SupabaseAuthState.NotConfigured -> strings.cloudNotConfiguredTitle
+                                else -> strings.cloudOpenAuthAction
+                            }
+                            Text(
+                                text = sub,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    if (supabaseAuthState is SupabaseAuthState.SignedIn) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = onSyncNow,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("profile_sync_now_button")
+                            ) {
+                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(strings.cloudSyncNowAction, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = onSignOutSupabase,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("profile_signout_button")
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(strings.cloudAuthSignOut, maxLines = 1)
+                            }
+                        }
+                    } else {
+                        Button(
+                            onClick = onOpenSupabaseAuth,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("profile_open_auth_button")
+                        ) {
+                            Text(strings.cloudOpenAuthAction)
+                        }
+                    }
+                }
+            }
+
             // Local Cryptographic Status Badges
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -295,6 +418,7 @@ fun ProfileScreen(
     if (showEditDialog) {
         var name by remember { mutableStateOf(identity.displayName) }
         var bio by remember { mutableStateOf(identity.bio) }
+        var username by remember { mutableStateOf(identity.username.orEmpty()) }
         AlertDialog(
             onDismissRequest = { showEditDialog = false },
             title = { Text(strings.editProfile) },
@@ -304,6 +428,17 @@ fun ProfileScreen(
                         value = name,
                         onValueChange = { if (it.length <= 40) name = it },
                         label = { Text(strings.displayNameLabel) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { raw ->
+                            val clean = raw.lowercase().filter { it.isLetterOrDigit() || it == '_' }
+                            if (clean.length <= 28) username = clean
+                        },
+                        label = { Text(strings.cloudUsernameLabel) },
+                        prefix = { Text("@") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -320,7 +455,7 @@ fun ProfileScreen(
                 Button(
                     onClick = {
                         if (name.trim().isNotEmpty()) {
-                            onUpdateProfile(name.trim(), bio.trim())
+                            onUpdateProfile(name.trim(), bio.trim(), username.trim().takeIf { it.isNotBlank() })
                             showEditDialog = false
                         }
                     },

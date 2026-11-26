@@ -45,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -52,7 +53,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import coil.compose.AsyncImage
 import com.example.crypto.QrCodeCodec
+import java.io.File
 import com.example.p2p.PeerLinkState
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -82,6 +85,7 @@ fun PeerAvatar(
     size: Dp = 44.dp,
     isGroup: Boolean = false,
     linkState: PeerLinkState? = null,
+    avatarLocalPath: String? = null,
     modifier: Modifier = Modifier
 ) {
     val palette = AvatarGradients[abs(seed.hashCode()) % AvatarGradients.size]
@@ -93,6 +97,9 @@ fun PeerAvatar(
             else -> "?"
         }
     }
+    val hasLocalPhoto = remember(avatarLocalPath) {
+        !avatarLocalPath.isNullOrBlank() && File(avatarLocalPath).exists()
+    }
 
     Box(modifier = modifier.size(size), contentAlignment = Alignment.Center) {
         Box(
@@ -102,21 +109,34 @@ fun PeerAvatar(
                 .background(Brush.linearGradient(palette)),
             contentAlignment = Alignment.Center
         ) {
-            if (isGroup) {
-                Icon(
-                    imageVector = Icons.Rounded.Group,
-                    contentDescription = name,
-                    tint = Color.White,
-                    modifier = Modifier.size(size * 0.52f)
-                )
-            } else {
-                Text(
-                    text = initials,
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
+            when {
+                hasLocalPhoto && !isGroup -> {
+                    AsyncImage(
+                        model = File(avatarLocalPath!!),
+                        contentDescription = name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(size)
+                            .clip(CircleShape)
                     )
-                )
+                }
+                isGroup -> {
+                    Icon(
+                        imageVector = Icons.Rounded.Group,
+                        contentDescription = name,
+                        tint = Color.White,
+                        modifier = Modifier.size(size * 0.52f)
+                    )
+                }
+                else -> {
+                    Text(
+                        text = initials,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    )
+                }
             }
         }
 

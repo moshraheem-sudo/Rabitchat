@@ -32,11 +32,17 @@ interface PeerDao {
     @Query("SELECT * FROM peer_contacts WHERE peerId = :peerId")
     suspend fun getPeer(peerId: String): PeerContactEntity?
 
+    @Query("SELECT * FROM peer_contacts WHERE supabaseUserId = :userId LIMIT 1")
+    suspend fun getPeerBySupabaseUserId(userId: String): PeerContactEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPeer(peer: PeerContactEntity)
 
     @Query("UPDATE peer_contacts SET lastSeenAt = :timestamp WHERE peerId = :peerId")
     suspend fun updateLastSeen(peerId: String, timestamp: Long)
+
+    @Query("UPDATE peer_contacts SET isOnline = :online WHERE supabaseUserId = :userId")
+    suspend fun updateOnlineByUserId(userId: String, online: Boolean)
 
     @Query("UPDATE peer_contacts SET verified = :verified WHERE peerId = :peerId")
     suspend fun setVerified(peerId: String, verified: Boolean)
@@ -65,8 +71,14 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations WHERE conversationId = :conversationId")
     suspend fun getConversation(conversationId: String): ConversationEntity?
 
+    @Query("SELECT * FROM conversations WHERE remoteConversationId = :remoteId LIMIT 1")
+    suspend fun getConversationByRemoteId(remoteId: String): ConversationEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertConversation(conversation: ConversationEntity)
+
+    @Query("UPDATE conversations SET remoteConversationId = :remoteId WHERE conversationId = :conversationId")
+    suspend fun updateRemoteConversationId(conversationId: String, remoteId: String)
 
     @Query("UPDATE conversations SET lastMessagePreview = :preview, lastMessageTimestamp = :timestamp WHERE conversationId = :conversationId")
     suspend fun updateLastMessage(conversationId: String, preview: String, timestamp: Long)
@@ -122,6 +134,9 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE isOutgoing = 1 AND status = 'PENDING' ORDER BY timestamp ASC")
     suspend fun getAllPendingOutgoingMessages(): List<MessageEntity>
 
+    @Query("SELECT * FROM messages WHERE isOutgoing = 1 AND syncedToServer = 0 ORDER BY timestamp ASC")
+    suspend fun getUnsyncedOutgoingMessages(): List<MessageEntity>
+
     @Query("SELECT * FROM messages WHERE isDeleted = 0 AND (textContent LIKE '%' || :query || '%' OR fileName LIKE '%' || :query || '%') ORDER BY timestamp DESC LIMIT 100")
     fun searchMessages(query: String): Flow<List<MessageEntity>>
 
@@ -130,6 +145,9 @@ interface MessageDao {
 
     @Query("UPDATE messages SET status = :status WHERE messageId = :messageId")
     suspend fun updateStatus(messageId: String, status: String)
+
+    @Query("UPDATE messages SET syncedToServer = :synced, remoteMessageId = :remoteId, remoteStoragePath = COALESCE(:storagePath, remoteStoragePath) WHERE messageId = :messageId")
+    suspend fun markSyncedToServer(messageId: String, synced: Boolean, remoteId: String?, storagePath: String?)
 
     @Query("UPDATE messages SET status = 'READ' WHERE conversationId = :conversationId AND isOutgoing = 1 AND status IN ('SENT', 'DELIVERED')")
     suspend fun markOutgoingAsRead(conversationId: String)
@@ -154,4 +172,16 @@ interface MessageDao {
 
     @Query("SELECT COUNT(*) FROM messages")
     fun observeTotalMessageCount(): Flow<Int>
+}
+
+@Dao
+interface CallLogDao {
+    @Query("SELECT * FROM call_logs ORDER BY startedAt DESC LIMIT 100")
+    fun observeCallLogs(): Flow<List<CallLogEntity>>
+
+    @Query("SELECT * FROM call_logs WHERE callId = :callId")
+    suspend fun getCallLog(callId: String): CallLogEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCallLog(callLog: CallLogEntity)
 }

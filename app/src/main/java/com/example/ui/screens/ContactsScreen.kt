@@ -47,7 +47,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
+import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.CircularProgressIndicator
 import com.example.data.local.PeerContactEntity
+import com.example.data.remote.ProfileDto
+import com.example.data.remote.SupabaseAuthState
 import com.example.p2p.DiscoveredLanPeer
 import com.example.p2p.PeerLinkState
 import com.example.ui.components.PeerAvatar
@@ -62,6 +71,13 @@ fun ContactsScreen(
     peers: List<PeerContactEntity>,
     peerLinkStates: Map<String, PeerLinkState>,
     lanPeers: List<DiscoveredLanPeer>,
+    supabaseAuthState: SupabaseAuthState = SupabaseAuthState.NotConfigured,
+    remoteSearchResults: List<ProfileDto> = emptyList(),
+    isSearchingRemote: Boolean = false,
+    onlineSupabaseUsers: Set<String> = emptySet(),
+    onSearchRemoteUsers: (String) -> Unit = {},
+    onAddRemoteProfile: (ProfileDto) -> Unit = {},
+    onOpenSupabaseAuth: () -> Unit = {},
     onProcessLink: (String) -> Unit,
     onOpenQrScanner: () -> Unit,
     onGenerateServerlessOffer: (String) -> Unit,
@@ -71,6 +87,7 @@ fun ContactsScreen(
 ) {
     val strings = LocalAppStrings.current
     var linkInput by rememberSaveable { mutableStateOf("") }
+    var remoteQuery by rememberSaveable { mutableStateOf("") }
 
     Scaffold(
         topBar = {
@@ -99,6 +116,130 @@ fun ContactsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // 0. Search Users on Central Supabase Server
+            item {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Search, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text(strings.cloudSearchTitle, style = MaterialTheme.typography.titleMedium)
+                        }
+
+                        if (supabaseAuthState is SupabaseAuthState.SignedIn) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = remoteQuery,
+                                    onValueChange = { remoteQuery = it },
+                                    placeholder = {
+                                        Text(strings.cloudSearchPlaceholder, style = MaterialTheme.typography.bodySmall)
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("contacts_remote_search_input")
+                                )
+                                Button(
+                                    onClick = { onSearchRemoteUsers(remoteQuery) },
+                                    enabled = remoteQuery.trim().length >= 2 && !isSearchingRemote,
+                                    modifier = Modifier.testTag("contacts_remote_search_button")
+                                ) {
+                                    if (isSearchingRemote) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    } else {
+                                        Text(strings.cloudSearchButton)
+                                    }
+                                }
+                            }
+
+                            if (remoteSearchResults.isNotEmpty()) {
+                                remoteSearchResults.forEach { profile ->
+                                    val isOnline = profile.isOnline || onlineSupabaseUsers.contains(profile.id)
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            PeerAvatar(
+                                                name = profile.displayName,
+                                                seed = profile.peerId,
+                                                size = 42.dp,
+                                                linkState = if (isOnline) PeerLinkState.ONLINE_P2P else PeerLinkState.OFFLINE
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = profile.displayName,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                val handle = profile.username?.let { "@$it • " }.orEmpty()
+                                                Text(
+                                                    text = "$handle${profile.peerId}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            FilledTonalButton(
+                                                onClick = { onAddRemoteProfile(profile) },
+                                                modifier = Modifier.testTag("add_remote_${profile.id}")
+                                            ) {
+                                                Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(strings.cloudAddAndChat, maxLines = 1)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (remoteQuery.trim().length >= 2 && !isSearchingRemote) {
+                                Text(
+                                    text = strings.cloudNoResults,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            FilledTonalButton(
+                                onClick = onOpenSupabaseAuth,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("contacts_open_supabase_auth")
+                            ) {
+                                Text(strings.cloudOpenAuthAction)
+                            }
+                        }
+                    }
+                }
+            }
+
             // 1. Add Peer / Paste Invite / Serverless Offer-Answer Card
             item {
                 Card(
@@ -291,7 +432,13 @@ fun ContactsScreen(
                 }
             } else {
                 items(peers, key = { it.peerId }) { peer ->
-                    val linkState = peerLinkStates[peer.peerId] ?: PeerLinkState.OFFLINE
+                    val p2pState = peerLinkStates[peer.peerId] ?: PeerLinkState.OFFLINE
+                    val linkState = when {
+                        p2pState != PeerLinkState.OFFLINE -> p2pState
+                        peer.isOnline || (peer.supabaseUserId != null && onlineSupabaseUsers.contains(peer.supabaseUserId)) ->
+                            PeerLinkState.ONLINE_P2P
+                        else -> PeerLinkState.OFFLINE
+                    }
                     Card(
                         shape = RoundedCornerShape(18.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
